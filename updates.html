@@ -367,6 +367,53 @@
   <!-- 01 — Latest update -->
   <section>
     <div class="section-num"><span lang="ru">01 — Последнее обновление</span><span lang="en">01 — Latest update</span></div>
+    <h2 class="section-heading"><span lang="ru">v0.9.32 — FastNote: зашифрованные заметки с самосжиганием + QRFile на главной</span><span lang="en">v0.9.32 — FastNote: encrypted self-destructing notes + QRFile on the home screen</span></h2>
+
+    <div class="release">
+      <div class="release-meta">
+        <span class="release-version">v0.9.32</span>
+        <span class="release-date"><span lang="ru">декабрь 2026</span><span lang="en">December 2026</span></span>
+        <span class="release-tag"><span lang="ru">фича</span><span lang="en">feature</span></span>
+        <span class="release-tag"><span lang="ru">шифрование</span><span lang="en">encryption</span></span>
+      </div>
+      <h3 class="release-title">
+        <span lang="ru">Новая кнопка FastNote рядом с QRFile на главном экране: создаёт зашифрованную заметку, которая хранится только в памяти сервера и сгорает по правилу — после первого открытия, после N открытий или по таймеру</span>
+        <span lang="en">A new FastNote button next to QRFile on the home screen: creates an encrypted note that lives only in server RAM and burns by rule — after first open, after N openings, or on a timer</span>
+      </h3>
+
+      <h4><span lang="ru">FastNote</span><span lang="en">FastNote</span></h4>
+      <ul>
+        <li>
+          <span lang="ru"><b>Сквозное шифрование</b>: текст шифруется в браузере (Argon2id от кода → AES-256-GCM). Сервер хранит только шифротекст и не может прочитать заметку без кода — даже её владелец</span>
+          <span lang="en"><b>End-to-end encryption</b>: the text is encrypted in the browser (Argon2id over the code → AES-256-GCM). The server holds only ciphertext and cannot read the note without the code — not even its owner</span>
+        </li>
+        <li>
+          <span lang="ru"><b>Только RAM, никаких баз данных</b>: выключение или перезапуск сервера — и все заметки пропадают навсегда</span>
+          <span lang="en"><b>RAM-only, no databases</b>: shut down or restart the server and every note is gone forever</span>
+        </li>
+        <li>
+          <span lang="ru"><b>Срок действия на выбор</b>: сжечь после первого открытия, сжечь после X открытий или удалить через X минут/часов</span>
+          <span lang="en"><b>Choose the expiry</b>: burn after first open, burn after X openings, or delete after X minutes/hours</span>
+        </li>
+        <li>
+          <span lang="ru"><b>Код вместо ссылки</b>: заметка открывается по коду (12 символов, ~62 бита энтропии); код нигде не сохраняется и не восстанавливается</span>
+          <span lang="en"><b>A code instead of a link</b>: the note opens with a 12-character code (~62 bits of entropy); the code is never stored and cannot be recovered</span>
+        </li>
+      </ul>
+
+      <h4><span lang="ru">Главный экран</span><span lang="en">Home screen</span></h4>
+      <ul>
+        <li>
+          <span lang="ru">FastFile переименована в QRFile и занимает половину ширины ряда; справа — новая кнопка FastNote</span>
+          <span lang="en">FastFile renamed to QRFile and takes half the row width; the new FastNote button sits to its right</span>
+        </li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- 02 — Previous release -->
+  <section>
+    <div class="section-num"><span lang="ru">02 — Предыдущий релиз</span><span lang="en">02 — Previous release</span></div>
     <h2 class="section-heading"><span lang="ru">v0.9.31 — Гарантированное восстановление ключей: запрос по требованию + пульс + индикатор в чате</span><span lang="en">v0.9.31 — Guaranteed key recovery: on-demand request + heartbeat + in-chat indicator</span></h2>
 
     <div class="release">
@@ -403,7 +450,7 @@
 
   <!-- 02 — Previous release -->
   <section>
-    <div class="section-num"><span lang="ru">02 — Предыдущий релиз</span><span lang="en">02 — Previous release</span></div>
+    <div class="section-num"><span lang="ru">03 — Предыдущий релиз</span><span lang="en">03 — Previous release</span></div>
     <h2 class="section-heading"><span lang="ru">v0.9.30 — Фикс: «видно, как собеседник набирает, а сообщения не приходят» — самолечение без пересоздания комнаты</span><span lang="en">v0.9.30 — Fix: "I see them typing but messages never arrive" — self-healing without recreating the room</span></h2>
 
     <div class="release">
@@ -432,7 +479,7 @@
 
   <!-- 02 — Previous release -->
   <section>
-    <div class="section-num"><span lang="ru">03 — Предыдущий релиз</span><span lang="en">03 — Previous release</span></div>
+    <div class="section-num"><span lang="ru">04 — Предыдущий релиз</span><span lang="en">04 — Previous release</span></div>
     <h2 class="section-heading"><span lang="ru">v0.9.29 — Безопасность: fail-closed админка, приватный peek, переводы, SSH-харднинг сервера</span><span lang="en">v0.9.29 — Security: fail-closed admin, private peek, translations, server SSH hardening</span></h2>
 
     <div class="release">
@@ -477,7 +524,7 @@
 
   <!-- 02 — Previous release -->
   <section>
-    <div class="section-num"><span lang="ru">04 — Предыдущий релиз</span><span lang="en">04 — Previous release</span></div>
+    <div class="section-num"><span lang="ru">05 — Предыдущий релиз</span><span lang="en">05 — Previous release</span></div>
     <h2 class="section-heading"><span lang="ru">v0.9.28 — Корневой фикс: выбор «4/6/8 участников» реально доходил до сервера как 2</span><span lang="en">v0.9.28 — Root fix: the "4/6/8 participants" selection actually reached the server as 2</span></h2>
 
     <div class="release">
@@ -506,7 +553,7 @@
 
   <!-- 02 — Previous release -->
   <section>
-    <div class="section-num"><span lang="ru">05 — Предыдущий релиз</span><span lang="en">05 — Previous release</span></div>
+    <div class="section-num"><span lang="ru">06 — Предыдущий релиз</span><span lang="en">06 — Previous release</span></div>
     <h2 class="section-heading"><span lang="ru">v0.9.27 — «Создал на 4, а слотов 2/2»: теперь размер комнаты виден сразу при входе</span><span lang="en">v0.9.27 — "Created a 4-slot room but it says 2/2": the room size is now visible on entry</span></h2>
 
     <div class="release">
@@ -539,7 +586,7 @@
 
   <!-- 02 — Previous release -->
   <section>
-    <div class="section-num"><span lang="ru">06 — Предыдущий релиз</span><span lang="en">06 — Previous release</span></div>
+    <div class="section-num"><span lang="ru">07 — Предыдущий релиз</span><span lang="en">07 — Previous release</span></div>
     <h2 class="section-heading"><span lang="ru">v0.9.26 — Фикс: «онлайн виден, а сообщения не доходят» — ключ переотправляется при переподключении</span><span lang="en">v0.9.26 — Fix: "shows online but messages never arrive" — the key is re-shipped on reconnect</span></h2>
 
     <div class="release">
@@ -568,7 +615,7 @@
 
   <!-- 02 — Previous release -->
   <section>
-    <div class="section-num"><span lang="ru">07 — Предыдущий релиз</span><span lang="en">07 — Previous release</span></div>
+    <div class="section-num"><span lang="ru">08 — Предыдущий релиз</span><span lang="en">08 — Previous release</span></div>
     <h2 class="section-heading"><span lang="ru">v0.9.25 — Фикс: файлы не доходили при обрыве сети — теперь загрузка повторяется сама</span><span lang="en">v0.9.25 — Fix: files failed on a network hiccup — transfers now retry automatically</span></h2>
 
     <div class="release">
@@ -597,7 +644,7 @@
 
   <!-- 02 — Previous release -->
   <section>
-    <div class="section-num"><span lang="ru">08 — Предыдущий релиз</span><span lang="en">08 — Previous release</span></div>
+    <div class="section-num"><span lang="ru">09 — Предыдущий релиз</span><span lang="en">09 — Previous release</span></div>
     <h2 class="section-heading"><span lang="ru">v0.9.24 — Обновление без перезагрузки: страница никогда не перезагружается сама</span><span lang="en">v0.9.24 — Silent updates: the page never reloads itself anymore</span></h2>
 
     <div class="release">
@@ -626,7 +673,7 @@
 
   <!-- 02 — Previous release -->
   <section>
-    <div class="section-num"><span lang="ru">09 — Предыдущий релиз</span><span lang="en">09 — Previous release</span></div>
+    <div class="section-num"><span lang="ru">10 — Предыдущий релиз</span><span lang="en">10 — Previous release</span></div>
     <h2 class="section-heading"><span lang="ru">v0.9.23 — Фикс соединения: страница больше не перезагружается при создании сессии, заявка не висит вечно</span><span lang="en">v0.9.23 — Connection fix: no more self-reload during session creation, claim no longer hangs forever</span></h2>
 
     <div class="release">
@@ -659,7 +706,7 @@
 
   <!-- 02 — Previous release -->
   <section>
-    <div class="section-num"><span lang="ru">10 — Предыдущий релиз</span><span lang="en">10 — Previous release</span></div>
+    <div class="section-num"><span lang="ru">11 — Предыдущий релиз</span><span lang="en">11 — Previous release</span></div>
     <h2 class="section-heading"><span lang="ru">v0.9.22 — Переносы строк в сообщениях: многострочный ввод и вставка списков</span><span lang="en">v0.9.22 — Line breaks in messages: multi-line input and pasting lists</span></h2>
 
     <div class="release">
@@ -692,7 +739,7 @@
 
   <!-- 02 — Previous release -->
   <section>
-    <div class="section-num"><span lang="ru">11 — Предыдущий релиз</span><span lang="en">11 — Previous release</span></div>
+    <div class="section-num"><span lang="ru">12 — Предыдущий релиз</span><span lang="en">12 — Previous release</span></div>
     <h2 class="section-heading"><span lang="ru">v0.9.21 — Файлы до 250 МБ + понятная ошибка при превышении лимита</span><span lang="en">v0.9.21 — Files up to 250 MB + clear error when the limit is exceeded</span></h2>
 
     <div class="release">
@@ -725,7 +772,7 @@
 
   <!-- 02 — Previous release -->
   <section>
-    <div class="section-num"><span lang="ru">12 — Предыдущий релиз</span><span lang="en">12 — Previous release</span></div>
+    <div class="section-num"><span lang="ru">13 — Предыдущий релиз</span><span lang="en">13 — Previous release</span></div>
     <h2 class="section-heading"><span lang="ru">v0.9.20 — Фикс: групповые сессии (3–8) показывали «1 of 2»</span><span lang="en">v0.9.20 — Fix: group sessions (3–8) showed "1 of 2"</span></h2>
 
     <div class="release">
@@ -754,7 +801,7 @@
 
   <!-- 03 — Previous release -->
   <section>
-    <div class="section-num"><span lang="ru">13 — Предыдущий релиз</span><span lang="en">13 — Previous release</span></div>
+    <div class="section-num"><span lang="ru">14 — Предыдущий релиз</span><span lang="en">14 — Previous release</span></div>
     <h2 class="section-heading"><span lang="ru">v0.9.19 — Перетащите файлы в окно чата, чтобы отправить</span><span lang="en">v0.9.19 — Drop files into the chat window to send them</span></h2>
 
     <div class="release">
@@ -783,7 +830,7 @@
 
   <!-- 03 — Previous release -->
   <section>
-    <div class="section-num"><span lang="ru">14 — Предыдущий релиз</span><span lang="en">14 — Previous release</span></div>
+    <div class="section-num"><span lang="ru">15 — Предыдущий релиз</span><span lang="en">15 — Previous release</span></div>
     <h2 class="section-heading"><span lang="ru">v0.9.16 — Голосовые и картинки доезжают до всех + микрофон гаснет после записи</span><span lang="en">v0.9.16 — Voice &amp; images now reach everyone + mic released after recording</span></h2>
 
     <div class="release">
@@ -821,7 +868,7 @@
 
   <!-- 03 — Previous release -->
   <section>
-    <div class="section-num"><span lang="ru">15 — Предыдущий релиз</span><span lang="en">15 — Previous release</span></div>
+    <div class="section-num"><span lang="ru">16 — Предыдущий релиз</span><span lang="en">16 — Previous release</span></div>
     <h2 class="section-heading"><span lang="ru">v0.9.15 — Работа на любом reverse-proxy без CDN + картинки в чате</span><span lang="en">v0.9.15 — Runs behind any plain reverse-proxy (no CDN) + chat images</span></h2>
 
     <div class="release">
@@ -863,7 +910,7 @@
 
   <!-- 04 — Earlier release -->
   <section>
-    <div class="section-num"><span lang="ru">16 — Ранний релиз</span><span lang="en">16 — Earlier release</span></div>
+    <div class="section-num"><span lang="ru">17 — Ранний релиз</span><span lang="en">17 — Earlier release</span></div>
     <h2 class="section-heading"><span lang="ru">v0.9.13 — Критические фиксы + Nee2P Lite + полная локализация</span><span lang="en">v0.9.13 — Critical fixes + Nee2P Lite + complete localization</span></h2>
 
     <div class="release">
@@ -947,7 +994,7 @@
 
   <!-- 05 — Earlier still -->
   <section>
-    <div class="section-num"><span lang="ru">17 — Ещё ранее</span><span lang="en">17 — Earlier still</span></div>
+    <div class="section-num"><span lang="ru">18 — Ещё ранее</span><span lang="en">18 — Earlier still</span></div>
     <h2 class="section-heading"><span lang="ru">v0.8.7 — Критический фикс парного соединения + Nee2P Lite</span><span lang="en">v0.8.7 — Critical pairing fix + Nee2P Lite</span></h2>
 
     <div class="release">
@@ -1018,7 +1065,7 @@
 
   <!-- 06 — Version history -->
   <section>
-    <div class="section-num"><span lang="ru">18 — История версий</span><span lang="en">18 — Version history</span></div>
+    <div class="section-num"><span lang="ru">19 — История версий</span><span lang="en">19 — Version history</span></div>
     <h2 class="section-heading"><span lang="ru">v0.8.5 — Полная локализация + умный Service Worker</span><span lang="en">v0.8.5 — Full localization + smart Service Worker</span></h2>
 
     <div class="release">
