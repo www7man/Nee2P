@@ -849,6 +849,10 @@ function FastNoteScreen({ open, onClose }) {
             background: 'rgba(255,255,255,0.04)', boxShadow: 'inset 0 0 0 0.5px rgba(255,255,255,0.09)',
             fontSize: 13.5, color: 'rgba(255,255,255,0.85)', lineHeight: 1.6,
             whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontWeight: 300,
+            // The app shell disables text selection globally (user-select:
+            // none in index.html) — the note body must stay selectable so
+            // the reader can copy just a fragment of it.
+            userSelect: 'text', WebkitUserSelect: 'text', cursor: 'text',
           }}>{result.text}</div>
           <button onClick={onClose} style={{ ...primaryBtn, marginTop: 12 }}>{t('fastnote.done')}</button>
         </div>)}
