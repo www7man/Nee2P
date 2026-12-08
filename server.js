@@ -245,6 +245,19 @@ const MAX_ROOM_BLOB_BYTES  = 500 * 1024 * 1024;
 const MAX_RELAY_BLOB_BYTES = 1024 * 1024 * 1024;
 let RELAY_BLOB_BYTES = 0;
 
+// ── FastNote: RAM-only encrypted one-time notes ──────────────
+// The body is AES-GCM ciphertext produced client-side from a key the server
+// never sees (Argon2id over the user-chosen opening code). The `id` is
+// SHA-256 of the code, so a wrong code simply misses the table. We only
+// store the ciphertext plus its destruction policy and enforce that policy:
+// ttl expiry, open-count limit, or burn-on-first-open.
+const MAX_NOTE_BYTES   = 64 * 1024;       // ciphertext cap per note
+const MAX_NOTE_TTL_MS  = 48 * ONE_HOUR;
+const MIN_NOTE_TTL_MS  = 60 * 1000;
+const MAX_NOTE_OPENS   = 100;
+const MAX_NOTES        = 10000;
+const notes = new Map(); // id(64 hex) → {iv, ct, createdAt, expiresAt, maxOpens, opens, burnOnOpen}
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js':   'application/javascript; charset=utf-8',
@@ -811,6 +824,8 @@ const server = http.createServer((req, res) => {
   if (isWrite && p === '/r/push-subscribe')   return handlePushSubscribe(req, res);
   if (isWrite && p === '/r/push-unsubscribe') return handlePushUnsubscribe(req, res);
   if (isWrite && p === '/r/peek')             return handlePeek(req, res);
+  if (isWrite && p === '/r/note/put')         return handleNotePut(req, res);
+  if (isWrite && p === '/r/note/get')         return handleNoteGet(req, res);
 
   // Encrypted blob upload / fetch. PUT body is raw ciphertext (NOT JSON), so
   // we bypass the JSON readBody helper.
@@ -976,6 +991,75 @@ async function handlePeek(req, res) {
   // enough to monitor a session's activity without knowing the phrase key.
   // The join UI no longer needs the counters: it just confirms the room.
   sendJSON(res, 200, { ok: true, exists: !!r });
+}
+
+// ─── FastNote handlers ───────────────────────────────────────
+// POST /r/note/put {id, iv, ct, burnOnOpen?|maxOpens?|ttlMs?}
+// POST /r/note/get {id}
+// RAM-only; nothing here touches disk and the sweep below drops expired
+// notes on the same tick as room GC. The relay can NOT read note bodies:
+// `ct`/`iv` are client-side AES-GCM over a key derived from the opening
+// code, and `id` is SHA-256(code) so enumeration without the code is the
+// only attack surface — mitigated by 64-hex ids + the global rate limiter.
+async function handleNotePut(req, res) {
+  let body;
+  try { body = await readBody(req); } catch { return sendJSON(res, 400, { ok: false, reason: 'bad-body' }); }
+
+  const id = body.id;
+  if (!id || !/^[a-f0-9]{64}$/.test(id)) return sendJSON(res, 400, { ok: false, reason: 'bad-id' });
+  if (typeof body.iv !== 'string' || !/^[A-Za-z0-9+/=]{16,32}$/.test(body.iv)) return sendJSON(res, 400, { ok: false, reason: 'bad-iv' });
+  const ct = String(body.ct || '');
+  if (!ct || ct.length > MAX_NOTE_BYTES) return sendJSON(res, 413, { ok: false, reason: 'note-too-large' });
+
+  // Destruction policy — exactly one of burn/opens/ttl.
+  const burnOnOpen = body.burnOnOpen === true;
+  let maxOpens = 0, ttlMs = 0;
+  if (burnOnOpen) {
+    maxOpens = 1;
+    ttlMs = MAX_NOTE_TTL_MS;              // even burn-notes age out eventually
+  } else if (Number.isFinite(body.maxOpens) && body.maxOpens >= 1) {
+    maxOpens = Math.min(Math.floor(body.maxOpens), MAX_NOTE_OPENS);
+    ttlMs = MAX_NOTE_TTL_MS;
+  } else if (Number.isFinite(body.ttlMs) && body.ttlMs >= MIN_NOTE_TTL_MS) {
+    ttlMs = Math.min(Math.floor(body.ttlMs), MAX_NOTE_TTL_MS);
+  } else {
+    return sendJSON(res, 400, { ok: false, reason: 'bad-policy' });
+  }
+
+  if (notes.size >= MAX_NOTES && !notes.has(id)) {
+    return sendJSON(res, 507, { ok: false, reason: 'notes-full' });
+  }
+
+  const expiresAt = Date.now() + ttlMs;
+  notes.set(id, { iv: body.iv, ct, createdAt: Date.now(), expiresAt, maxOpens, opens: 0, burnOnOpen });
+  return sendJSON(res, 200, { ok: true, expiresAt });
+}
+
+async function handleNoteGet(req, res) {
+  let body;
+  try { body = await readBody(req); } catch { return sendJSON(res, 400, { ok: false, reason: 'bad-body' }); }
+  const id = body.id;
+  if (!id || !/^[a-f0-9]{64}$/.test(id)) return sendJSON(res, 400, { ok: false, reason: 'bad-id' });
+
+  const n = notes.get(id);
+  if (!n) return sendJSON(res, 200, { ok: false, reason: 'not-found' });
+  if (n.expiresAt <= Date.now()) {
+    notes.delete(id);
+    return sendJSON(res, 200, { ok: false, reason: 'not-found' });
+  }
+
+  // Burn-on-open: delete BEFORE handing out the ciphertext — even if the
+  // response is lost in transit the note is gone; the sender re-creates it.
+  if (n.burnOnOpen) {
+    notes.delete(id);
+    return sendJSON(res, 200, { ok: true, iv: n.iv, ct: n.ct, burned: true });
+  }
+
+  n.opens += 1;
+  const opensLeft = Math.max(0, n.maxOpens - n.opens);
+  const out = { ok: true, iv: n.iv, ct: n.ct, opensLeft };
+  if (n.maxOpens >= 1 && n.opens >= n.maxOpens) notes.delete(id);
+  return sendJSON(res, 200, out);
 }
 
 async function handleSend(req, res) {
@@ -2031,6 +2115,10 @@ server.on('upgrade', (req, socket, head) => {
 // ─── periodic cleanup ────────────────────────────────────────
 setInterval(() => {
   const now = Date.now();
+  // FastNote sweep: expired notes vanish from RAM here, same tick as rooms.
+  for (const [id, n] of notes) {
+    if (n.expiresAt <= now) notes.delete(id);
+  }
   for (const [id, room] of rooms) {
     if (room.expiresAt <= now) { destroyRoom(id); continue; }
     // session sweep

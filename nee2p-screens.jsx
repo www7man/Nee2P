@@ -35,6 +35,7 @@ function WelcomeScreen({ palette, onCreate, onJoin, onInfo,
   const [showCloneModal, setShowCloneModal] = React.useState(false);
   const [showModeSheet, setShowModeSheet] = React.useState(false);
   const [showFastFile, setShowFastFile] = React.useState(false);
+  const [showFastNote, setShowFastNote] = React.useState(false);
   const [copiedStep, setCopiedStep] = React.useState(null);
   const [selectedOS, setSelectedOS] = React.useState('mac');
   const handleCopyCmd = (stepId, cmd) => {
@@ -137,11 +138,18 @@ function WelcomeScreen({ palette, onCreate, onJoin, onInfo,
           style={{ height: 54, borderRadius: 18 }}>
           {t('welcome.join')}
         </GlassButton>
-        <GlassButton palette={palette} onClick={() => setShowFastFile(true)}
-          icon={<Icon.Bolt size={16} color="rgba(255,255,255,0.85)" />}
-          style={{ height: 54, borderRadius: 18 }}>
-          {t('welcome.fastfile')}
-        </GlassButton>
+        <div style={{ display: 'flex', gap: 9 }}>
+          <GlassButton palette={palette} onClick={() => setShowFastFile(true)}
+            icon={<Icon.Bolt size={16} color="rgba(255,255,255,0.85)" />}
+            style={{ height: 54, borderRadius: 18, width: '50%', fontSize: 14 }}>
+            {t('welcome.fastfile')}
+          </GlassButton>
+          <GlassButton palette={palette} onClick={() => setShowFastNote(true)}
+            icon={<Icon.Lock size={16} color="rgba(255,255,255,0.85)" />}
+            style={{ height: 54, borderRadius: 18, flex: 1, fontSize: 14 }}>
+            {t('welcome.fastnote')}
+          </GlassButton>
+        </div>
         <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
           {[
             { icon: <Icon.Shield size={12} color="var(--tx-60)" />, label: t('welcome.security'), href: 'trust.html' },
@@ -377,6 +385,12 @@ function WelcomeScreen({ palette, onCreate, onJoin, onInfo,
         open={showFastFile}
         onClose={() => setShowFastFile(false)}
       />
+
+      {/* ── FastNote create / open ── */}
+      <FastNoteScreen
+        open={showFastNote}
+        onClose={() => setShowFastNote(false)}
+      />
     </div>
   );
 }
@@ -501,6 +515,343 @@ function FastFileScreen({ open, onClose }) {
           <span style={{ fontSize: 10.5, fontWeight: 400, color: 'rgba(232,200,150,0.8)',
             lineHeight: 1.5, letterSpacing: -0.02 }}>{t('fastfile.warning')}</span>
         </div>
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────
+// FastNote — RAM-only encrypted notes. The text is encrypted IN THE BROWSER
+// (Argon2id over the opening code → AES-256-GCM); the relay only ever sees
+// the ciphertext, an IV and SHA-256(code) as the lookup id. Destruction is
+// enforced server-side (burn-on-open / N opens / TTL) and everything lives
+// in RAM: a server restart wipes all notes forever. No database, no logs of
+// note bodies, no recoverable code.
+function FastNoteScreen({ open, onClose }) {
+  const t = window.Nee2Pi18n.t;
+  const [stage, setStage] = React.useState('choose'); // choose | create | created | open | result
+  const [expiryMode, setExpiryMode] = React.useState('burn'); // burn | opens | time
+  const [opensCount, setOpensCount] = React.useState('3');
+  const [timeValue, setTimeValue] = React.useState('30');
+  const [timeUnit, setTimeUnit] = React.useState('minutes'); // minutes | hours
+  const [code, setCode] = React.useState('');
+  const [text, setText] = React.useState('');
+  const [busy, setBusy] = React.useState(false);
+  const [err, setErr] = React.useState('');
+  const [openCode, setOpenCode] = React.useState('');
+  const [result, setResult] = React.useState(null); // {text, burned, opensLeft}
+  const [copied, setCopied] = React.useState(false);
+
+  if (!open) return null;
+
+  const basePath = location.pathname.replace(/[^/]*$/, '');
+  const C = window.Nee2PCrypto;
+
+  // High-entropy opening code: 12 chars from an unambiguous alphabet
+  // (~62 bits). Formatted XXXX-XXXX-XXXX for readability.
+  const genCode = () => {
+    const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+    const rnd = crypto.getRandomValues(new Uint8Array(12));
+    let out = '';
+    for (let i = 0; i < 12; i++) {
+      out += alphabet[rnd[i] % alphabet.length];
+      if (i % 4 === 3 && i !== 11) out += '-';
+    }
+    setCode(out);
+    setErr('');
+  };
+
+  const normCode = (s) => String(s || '').replace(/[\s-]+/g, '').toUpperCase();
+
+  const createNote = async () => {
+    setErr('');
+    const nc = normCode(code);
+    if (!nc || nc.length < 6) { setErr(t('fastnote.err.code')); return; }
+    if (!text.trim()) { setErr(t('fastnote.err.text')); return; }
+    setBusy(true);
+    try {
+      const keyObj = await C.deriveKey('fastnote.v1:' + nc);
+      const { iv, ct } = await C.encrypt(keyObj.key, text);
+      const id = await C.sha256Hex('fastnote.id.v1:' + nc);
+      const payload = { id, iv, ct };
+      if (expiryMode === 'burn')       payload.burnOnOpen = true;
+      else if (expiryMode === 'opens') payload.maxOpens = Math.max(1, Math.min(100, parseInt(opensCount, 10) || 1));
+      else                             payload.ttlMs = Math.max(60, parseInt(timeValue, 10) || 60) * (timeUnit === 'hours' ? 3600000 : 60000);
+      const r = await fetch(basePath + 'r/note/put', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const out = await r.json().catch(() => ({}));
+      if (!r.ok || !out.ok) throw new Error(out.reason || 'put-failed');
+      setStage('created');
+    } catch (e) {
+      setErr(t('fastnote.err.net') + (e && e.message ? ' (' + e.message + ')' : ''));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openNote = async () => {
+    setErr('');
+    const nc = normCode(openCode);
+    if (!nc) { setErr(t('fastnote.err.code')); return; }
+    setBusy(true);
+    try {
+      const id = await C.sha256Hex('fastnote.id.v1:' + nc);
+      const r = await fetch(basePath + 'r/note/get', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id }),
+      });
+      const out = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error('net');
+      if (!out.ok) { setErr(t('fastnote.notfound')); return; }
+      const keyObj = await C.deriveKey('fastnote.v1:' + nc);
+      let plain;
+      try {
+        plain = await C.decrypt(keyObj.key, out.iv, out.ct);
+      } catch {
+        // Server found the id but GCM auth failed — shouldn't happen for a
+        // SHA-256-matched code, but treat as wrong code rather than crash.
+        setErr(t('fastnote.badcode'));
+        return;
+      }
+      setResult({ text: plain, burned: !!out.burned, opensLeft: out.opensLeft });
+      setStage('result');
+    } catch {
+      setErr(t('fastnote.err.net'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copyCode = async () => {
+    try { await navigator.clipboard.writeText(code); setCopied(true); setTimeout(() => setCopied(false), 1500); } catch {}
+  };
+
+  const inputStyle = {
+    width: '100%', padding: '10px 12px', borderRadius: 10, border: 'none',
+    background: 'rgba(255,255,255,0.05)', boxShadow: 'inset 0 0 0 0.5px rgba(255,255,255,0.1)',
+    color: 'rgba(255,255,255,0.9)', fontSize: 13, fontFamily: 'inherit',
+    outline: 'none', letterSpacing: 0.2,
+  };
+  const labelStyle = {
+    display: 'block', fontSize: 9.5, fontWeight: 600, letterSpacing: 1.2,
+    textTransform: 'uppercase', color: 'rgba(255,255,255,0.35)',
+    fontFamily: 'var(--ff-mono)', marginBottom: 6,
+  };
+  const primaryBtn = {
+    width: '100%', height: 46, borderRadius: 13, border: 'none', cursor: busy ? 'wait' : 'pointer',
+    background: 'rgba(123,224,177,0.16)', color: '#7be0b1', fontSize: 13.5, fontWeight: 600,
+    fontFamily: 'inherit', letterSpacing: 0.2, transition: 'background 0.15s',
+  };
+  const segBtn = (active) => ({
+    flex: 1, padding: '8px 4px', borderRadius: 9, border: 'none', cursor: 'pointer',
+    fontSize: 11, fontWeight: 600, fontFamily: 'inherit', letterSpacing: 0.1,
+    background: active ? 'rgba(255,255,255,0.1)' : 'rgba(255,255,255,0.04)',
+    boxShadow: active ? 'inset 0 0 0 0.5px rgba(255,255,255,0.2)' : 'inset 0 0 0 0.5px rgba(255,255,255,0.07)',
+    color: active ? 'rgba(255,255,255,0.9)' : 'rgba(255,255,255,0.4)',
+    transition: 'background 0.15s, color 0.15s',
+  });
+
+  return (
+    <div onClick={onClose} style={{
+      position: 'fixed', inset: 0, zIndex: 2000,
+      background: 'rgba(0,0,0,0.6)',
+      backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)',
+      display: 'flex', alignItems: 'flex-end', justifyContent: 'center',
+      padding: '0 12px',
+      paddingBottom: 'max(20px, env(safe-area-inset-bottom, 0px))',
+      animation: 'fade-up 0.2s ease',
+    }}>
+      <div onClick={(e) => e.stopPropagation()} style={{
+        width: '100%', maxWidth: 440, background: '#0f0f15',
+        boxShadow: 'inset 0 0 0 0.5px rgba(255,255,255,0.1), 0 32px 80px rgba(0,0,0,0.7)',
+        borderRadius: 22,
+        padding: '20px 18px 22px',
+        maxHeight: '88vh', overflowY: 'auto',
+      }}>
+        {/* ── header ── */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Icon.Lock size={15} color="rgba(255,255,255,0.7)" />
+            <span style={{ fontSize: 15, fontWeight: 600, color: 'rgba(255,255,255,0.9)', letterSpacing: -0.3 }}>
+              {t('fastnote.title')}
+            </span>
+          </div>
+          <button onClick={onClose} style={{
+            background: 'none', border: 'none', cursor: 'pointer',
+            color: 'rgba(255,255,255,0.3)', fontSize: 18, lineHeight: 1, padding: '2px 6px',
+          }}>✕</button>
+        </div>
+
+        {/* ── choose: создать или открыть? ── */}
+        {stage === 'choose' && (<div>
+          <p style={{ margin: '0 0 14px', fontSize: 12.5, fontWeight: 300,
+            color: 'rgba(255,255,255,0.45)', lineHeight: 1.55, letterSpacing: -0.05 }}>
+            {t('fastnote.choose')}
+          </p>
+          {[
+            { key: 'create', icon: <Icon.Plus size={22} color="rgba(255,255,255,0.9)" />, label: t('fastnote.create'), desc: t('fastnote.create.desc'), go: () => { setStage('create'); if (!code) genCode(); } },
+            { key: 'open',   icon: <Icon.Eye size={22} color="rgba(255,255,255,0.9)" />,   label: t('fastnote.open'),   desc: t('fastnote.open.desc'),   go: () => setStage('open') },
+          ].map(({ key, icon, label, desc, go }) => (
+            <button key={key} onClick={go} style={{
+              width: '100%', display: 'flex', alignItems: 'center', gap: 13,
+              padding: '14px 14px', marginBottom: 8, cursor: 'pointer',
+              borderRadius: 14, border: 'none',
+              background: 'rgba(255,255,255,0.04)',
+              boxShadow: 'inset 0 0 0 0.5px rgba(255,255,255,0.09)',
+              textAlign: 'left', fontFamily: 'inherit', transition: 'background 0.15s',
+            }}
+            onMouseEnter={(e) => { e.currentTarget.style.background = 'rgba(255,255,255,0.07)'; }}
+            onMouseLeave={(e) => { e.currentTarget.style.background = 'rgba(255,255,255,0.04)'; }}
+            >
+              <div style={{
+                flexShrink: 0, width: 40, height: 40, borderRadius: 11,
+                background: 'rgba(255,255,255,0.06)',
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+              }}>{icon}</div>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: 14, fontWeight: 600, color: 'rgba(255,255,255,0.9)', marginBottom: 2, letterSpacing: -0.2 }}>{label}</div>
+                <div style={{ fontSize: 11.5, fontWeight: 300, color: 'rgba(255,255,255,0.4)', lineHeight: 1.4 }}>{desc}</div>
+              </div>
+              <Icon.Arrow size={13} color="rgba(255,255,255,0.35)" />
+            </button>
+          ))}
+          <div style={{
+            marginTop: 12, display: 'flex', gap: 8, alignItems: 'flex-start',
+            padding: '9px 11px', borderRadius: 10, background: 'rgba(255,255,255,0.03)',
+          }}>
+            <span style={{ fontSize: 12, lineHeight: 1.4, flexShrink: 0 }}>🔒</span>
+            <span style={{ fontSize: 11, fontWeight: 300, color: 'rgba(255,255,255,0.45)', lineHeight: 1.5 }}>{t('fastnote.desc')}</span>
+          </div>
+          <div style={{
+            marginTop: 8, display: 'flex', gap: 8, alignItems: 'flex-start',
+            padding: '9px 11px', borderRadius: 10, background: 'rgba(232,180,90,0.08)',
+          }}>
+            <span style={{ fontSize: 12, lineHeight: 1.4, flexShrink: 0 }}>⚠️</span>
+            <span style={{ fontSize: 10.5, fontWeight: 400, color: 'rgba(232,200,150,0.8)', lineHeight: 1.5, letterSpacing: -0.02 }}>{t('fastnote.ram')}</span>
+          </div>
+        </div>)}
+
+        {/* ── create form ── */}
+        {stage === 'create' && (<div>
+          <label style={labelStyle}>{t('fastnote.expiry')}</label>
+          <div style={{ display: 'flex', gap: 5, marginBottom: 10 }}>
+            <button style={segBtn(expiryMode === 'burn')}  onClick={() => setExpiryMode('burn')}>🔥 {t('fastnote.burn')}</button>
+            <button style={segBtn(expiryMode === 'opens')} onClick={() => setExpiryMode('opens')}>{t('fastnote.opens')}</button>
+            <button style={segBtn(expiryMode === 'time')}  onClick={() => setExpiryMode('time')}>⏱ {t('fastnote.time')}</button>
+          </div>
+          {expiryMode === 'opens' && (<div style={{ marginBottom: 10 }}>
+            <label style={labelStyle}>{t('fastnote.opens_count')}</label>
+            <input type="number" min="1" max="100" value={opensCount}
+              onChange={(e) => setOpensCount(e.target.value)} style={inputStyle} />
+          </div>)}
+          {expiryMode === 'time' && (<div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
+            <div style={{ flex: 1 }}>
+              <label style={labelStyle}>{t('fastnote.time_value')}</label>
+              <input type="number" min="1" value={timeValue}
+                onChange={(e) => setTimeValue(e.target.value)} style={inputStyle} />
+            </div>
+            <div style={{ width: 120 }}>
+              <label style={labelStyle}>&nbsp;</label>
+              <div style={{ display: 'flex', gap: 4 }}>
+                <button style={segBtn(timeUnit === 'minutes')} onClick={() => setTimeUnit('minutes')}>{t('fastnote.minutes')}</button>
+                <button style={segBtn(timeUnit === 'hours')}   onClick={() => setTimeUnit('hours')}>{t('fastnote.hours')}</button>
+              </div>
+            </div>
+          </div>)}
+
+          <label style={labelStyle}>{t('fastnote.code')}</label>
+          <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
+            <input value={code} onChange={(e) => setCode(e.target.value.toUpperCase())}
+              placeholder="XXXX-XXXX-XXXX" spellCheck="false" autoCapitalize="characters"
+              style={{ ...inputStyle, flex: 1, fontFamily: 'var(--ff-mono)', letterSpacing: 1.5 }} />
+            <button onClick={genCode} style={{
+              flexShrink: 0, padding: '0 12px', borderRadius: 10, border: 'none', cursor: 'pointer',
+              background: 'rgba(255,255,255,0.05)', boxShadow: 'inset 0 0 0 0.5px rgba(255,255,255,0.1)',
+              color: 'rgba(255,255,255,0.55)', fontSize: 11, fontWeight: 600, fontFamily: 'inherit',
+            }}>↻</button>
+          </div>
+
+          <label style={labelStyle}>{t('fastnote.text')}</label>
+          <textarea value={text} onChange={(e) => setText(e.target.value)}
+            placeholder={t('fastnote.text.ph')} rows={5}
+            style={{ ...inputStyle, resize: 'vertical', minHeight: 90, lineHeight: 1.5 }} />
+
+          {err && <div style={{ marginTop: 8, fontSize: 11.5, color: '#e88a8a', lineHeight: 1.5 }}>{err}</div>}
+
+          <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+            <button onClick={() => { setStage('choose'); setErr(''); }} style={{
+              ...primaryBtn, background: 'rgba(255,255,255,0.05)', color: 'rgba(255,255,255,0.5)',
+            }}>{t('fastnote.back')}</button>
+            <button onClick={createNote} disabled={busy} style={primaryBtn}>{t('fastnote.create.btn')}</button>
+          </div>
+        </div>)}
+
+        {/* ── created: show the code ── */}
+        {stage === 'created' && (<div>
+          <div style={{ textAlign: 'center', marginBottom: 14 }}>
+            <Icon.Check size={26} color="#7be0b1" />
+            <div style={{ fontSize: 14, fontWeight: 600, color: 'rgba(255,255,255,0.9)', marginTop: 6 }}>
+              {t('fastnote.created.title')}
+            </div>
+          </div>
+          <label style={labelStyle}>{t('fastnote.created.code')}</label>
+          <button onClick={copyCode} style={{
+            width: '100%', padding: '14px 10px', borderRadius: 12, border: 'none', cursor: 'pointer',
+            background: 'rgba(123,224,177,0.08)', boxShadow: 'inset 0 0 0 0.5px rgba(123,224,177,0.25)',
+            color: '#7be0b1', fontSize: 17, fontWeight: 700,
+            fontFamily: 'var(--ff-mono)', letterSpacing: 2,
+          }}>{copied ? t('fastnote.copied') : code}</button>
+          <div style={{
+            marginTop: 10, display: 'flex', gap: 8, alignItems: 'flex-start',
+            padding: '9px 11px', borderRadius: 10, background: 'rgba(232,180,90,0.08)',
+          }}>
+            <span style={{ fontSize: 12, lineHeight: 1.4, flexShrink: 0 }}>⚠️</span>
+            <span style={{ fontSize: 10.5, fontWeight: 400, color: 'rgba(232,200,150,0.8)', lineHeight: 1.5, letterSpacing: -0.02 }}>
+              {t('fastnote.created.warn')}
+            </span>
+          </div>
+          <button onClick={onClose} style={{ ...primaryBtn, marginTop: 12 }}>{t('fastnote.done')}</button>
+        </div>)}
+
+        {/* ── open form ── */}
+        {stage === 'open' && (<div>
+          <label style={labelStyle}>{t('fastnote.code')}</label>
+          <input value={openCode} onChange={(e) => setOpenCode(e.target.value.toUpperCase())}
+            placeholder={t('fastnote.open.code.ph')} spellCheck="false" autoCapitalize="characters"
+            style={{ ...inputStyle, fontFamily: 'var(--ff-mono)', letterSpacing: 1.5 }} />
+          {err && <div style={{ marginTop: 8, fontSize: 11.5, color: '#e88a8a', lineHeight: 1.5 }}>{err}</div>}
+          <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+            <button onClick={() => { setStage('choose'); setErr(''); }} style={{
+              ...primaryBtn, background: 'rgba(255,255,255,0.05)', color: 'rgba(255,255,255,0.5)',
+            }}>{t('fastnote.back')}</button>
+            <button onClick={openNote} disabled={busy} style={primaryBtn}>{t('fastnote.open.btn')}</button>
+          </div>
+        </div>)}
+
+        {/* ── result ── */}
+        {stage === 'result' && result && (<div>
+          {result.burned && (<div style={{
+            display: 'flex', gap: 8, alignItems: 'flex-start',
+            padding: '9px 11px', borderRadius: 10, background: 'rgba(232,120,90,0.1)', marginBottom: 10,
+          }}>
+            <span style={{ fontSize: 12, lineHeight: 1.4, flexShrink: 0 }}>🔥</span>
+            <span style={{ fontSize: 10.5, fontWeight: 400, color: 'rgba(240,170,150,0.9)', lineHeight: 1.5 }}>
+              {t('fastnote.burned')}
+            </span>
+          </div>)}
+          {typeof result.opensLeft === 'number' && result.opensLeft > 0 && (<div style={{
+            fontSize: 11, color: 'rgba(255,255,255,0.4)', marginBottom: 10, fontFamily: 'var(--ff-mono)',
+          }}>{t('fastnote.opensleft')}: {result.opensLeft}</div>)}
+          <div style={{
+            padding: '13px 14px', borderRadius: 12,
+            background: 'rgba(255,255,255,0.04)', boxShadow: 'inset 0 0 0 0.5px rgba(255,255,255,0.09)',
+            fontSize: 13.5, color: 'rgba(255,255,255,0.85)', lineHeight: 1.6,
+            whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontWeight: 300,
+          }}>{result.text}</div>
+          <button onClick={onClose} style={{ ...primaryBtn, marginTop: 12 }}>{t('fastnote.done')}</button>
+        </div>)}
       </div>
     </div>
   );
