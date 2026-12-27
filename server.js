@@ -88,10 +88,10 @@ const webpush = require('web-push');
 // on a REAL crash (e.g. a SIGSEGV or an explicit process.exit). Logs land
 // in ~/Library/Logs/nee2p-relay.err.log per the launchd plist.
 process.on('uncaughtException', (err) => {
-  console.error('uncaughtException:', err && err.stack || err);
+  console.error('uncaughtException', err?.name || 'Error');
 });
 process.on('unhandledRejection', (err) => {
-  console.error('unhandledRejection:', err && err.stack || err);
+  console.error('unhandledRejection', err?.name || 'Error');
 });
 
 const PORT = Number(process.env.PORT) || 8787;
@@ -214,6 +214,11 @@ const MAX_ROOMS = 50000;
 // Map<ip, {count, windowStart}>; window resets every CLAIM_IP_WINDOW_MS.
 const CLAIM_IP_WINDOW_MS = 5 * 60 * 1000;
 const CLAIM_IP_MAX = 20;
+// Keep short-lived rate-limit counters without raw addresses as map keys.
+const rateKey = crypto.randomBytes(32);
+function rateId(ip) {
+  return crypto.createHmac('sha256', rateKey).update(ip).digest('hex');
+}
 const CLAIM_IP_BUCKET = new Map();
 function claimIpAllow(ip) {
   const now = Date.now();
@@ -495,7 +500,7 @@ async function fireWebPush(session) {
       // subscription dead — drop it so we stop trying
       session.pushSubscription = null;
     } else {
-      console.warn('webpush send error', code || (err && err.message) || err);
+      console.warn('webpush send error', Number(code) || 'unknown');
     }
   }
 }
@@ -548,7 +553,24 @@ function broadcastToOthers(room, exceptSlotNum, event) {
 //     result = the claim-result message body to deliver to the claimer.
 //     pubKeyChanged = true when the slot's pubKey was added or replaced —
 //     callers should broadcast peer-pubkey events to all other slots.
-function performClaim(roomId, m) {
+function performClaim(roomId, m, validatedResume = false) {
+  const current = rooms.get(roomId);
+  const existing = current && current.expiresAt > Date.now() ? current : null;
+  const incompatible = {result:{type:'claim-result',ok:false,reason:'login-version'}};
+  // Only handleClaim can explicitly authorize a previously validated resume.
+  if (m.login) {
+    const {salt, hashes} = m.login;
+    if (typeof salt !== 'string' || !/^[a-f0-9]{32}$/.test(salt) ||
+        !Array.isArray(hashes) || hashes.length !== (existing ? 8 : 1) ||
+        !hashes.every(v => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v)) ||
+        (existing && existing.loginSalts?.[0] !== salt)) return incompatible;
+    let index = existing ? existing.slots.findIndex((slot,i) => slot && slot.passwordHash === hashes[i]) : 0;
+    if (index < 0) index = existing.slots.indexOf(null);
+    if (index < 0) return {result:{type:'claim-result',ok:false,reason:'locked'}};
+    m = {...m, passwordHash:hashes[index]};
+  } else if (existing?.loginSalts && !validatedResume) {
+    return incompatible;
+  }
   if (typeof m.passwordHash !== 'string' || !/^[a-f0-9]{64}$/.test(m.passwordHash)) {
     return { result: { type: 'claim-result', ok: false, reason: 'bad-hash' } };
   }
@@ -589,6 +611,7 @@ function performClaim(roomId, m) {
     // First claim creates the room and locks in groupMax (default 2).
     const gm = requestedGroupMax || DEFAULT_GROUP_MAX;
     room = new Room(roomId, gm);
+    if (m.login) room.loginSalts = [m.login.salt, ...Array.from({length:7}, newSalt)];
     if (typeof m.ttlMs === 'number' && Number.isFinite(m.ttlMs)) {
       room.ttlMs = Math.max(MIN_TTL_MS, Math.min(MAX_TTL_MS, Math.floor(m.ttlMs)));
       room.expiresAt = room.createdAt + room.ttlMs;
@@ -752,10 +775,13 @@ const PUBLIC_FILES = new Set([
   'nee2p-ui.jsx', 'nee2p-app.jsx', 'nee2p-screens.jsx',
   'vendor/argon2-bundled.min.js', 'vendor/babel.min.js', 'vendor/bip39-en.js',
   'vendor/mlkem.bundle.mjs', 'vendor/noble-ed25519.bundle.mjs', 'vendor/qrcode.min.js',
+  'privacy.jsx', 'vendor/jsQR.js', 'vendor/jsQR.LICENSE',
   'vendor/react-dom.production.min.js', 'vendor/react.production.min.js',
 ]);
 const server = http.createServer((req, res) => {
   res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=()');
   let url;
   try { url = new URL(req.url, 'http://localhost'); }
   catch { res.writeHead(400); return res.end(); }
@@ -781,7 +807,7 @@ const server = http.createServer((req, res) => {
     const xff = req.headers['x-forwarded-for'];
     const ip = (typeof xff === 'string' ? xff.split(',')[0].trim() : '')
             || req.socket.remoteAddress || 'unknown';
-    if (!rateLimitOk(ip)) {
+    if (!rateLimitOk(rateId(ip))) {
       res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8', 'Retry-After': '2' });
       return res.end('{"ok":false,"reason":"rate-limited"}');
     }
@@ -790,6 +816,7 @@ const server = http.createServer((req, res) => {
   // Yandex CDN strips POST (returns 405 before reaching the origin) but forwards
   // PUT. Accept both verbs so the client can pick whichever one survives the CDN.
   const isWrite = req.method === 'POST' || req.method === 'PUT';
+  if (isWrite && p === '/r/slot-salts') return handleSalts(req, res);
   if (isWrite && p === '/r/claim')  return handleClaim(req, res);
   if (isWrite && p === '/r/send')   return handleSend(req, res);
   if (req.method === 'GET' && p === '/r/poll')   return handlePoll(req, res, url);
@@ -857,6 +884,17 @@ function sendJSON(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
+const newSalt = () => crypto.randomBytes(16).toString('hex');
+async function handleSalts(req, res) {
+  let body;
+  try { body = await readBody(req); } catch { return sendJSON(res,400,{ok:false}); }
+  if (typeof body?.room !== 'string' || !/^[a-f0-9]{32}$/.test(body.room)) return sendJSON(res,400,{ok:false});
+  const room = rooms.get(body.room);
+  if (!room || room.expiresAt <= Date.now()) return sendJSON(res,200,{ok:true,salts:[newSalt()]});
+  if (!room.loginSalts) return sendJSON(res,200,{ok:false,reason:'login-version'});
+  return sendJSON(res,200,{ok:true,salts:room.loginSalts});
+}
+
 async function handleClaim(req, res) {
   let body;
   try { body = await readBody(req); } catch { return sendJSON(res, 400, { ok: false, reason: 'bad-body' }); }
@@ -873,6 +911,7 @@ async function handleClaim(req, res) {
   // A sleeping tab may outlive its short-lived HTTP token. Resume only
   // the exact room and key pair. Never create a room or displace a newer tab.
   if (body.resume === true) {
+    if (body.login) return sendJSON(res,400,{ok:false,reason:'bad-resume'});
     const current = rooms.get(room);
     const slot = current?.slots.find(s => s && s.passwordHash === body.passwordHash);
     if (!current || current.expiresAt <= Date.now() || current.createdAt !== body.createdAt || !slot) {
@@ -882,7 +921,7 @@ async function handleClaim(req, res) {
       return sendJSON(res, 200, {ok:false, reason:'session-replaced'});
     }
   }
-  const out = performClaim(room, body);
+  const out = performClaim(room, body, body.resume === true);
   if (!out.result.ok) return sendJSON(res, 200, out.result);
 
   // Throttle ONLY new-room creations per IP. Restores / joins to existing
@@ -892,7 +931,7 @@ async function handleClaim(req, res) {
     const xff = req.headers['x-forwarded-for'];
     const ip = (typeof xff === 'string' ? xff.split(',')[0].trim() : '')
             || req.socket.remoteAddress || 'unknown';
-    if (!claimIpAllow(ip)) {
+    if (!claimIpAllow(rateId(ip))) {
       // Roll back the room we just created so abusers can't fill the table.
       destroyRoom(room);
       return sendJSON(res, 429, { ok: false, reason: 'too-many-rooms' });
@@ -1124,18 +1163,19 @@ function handleOne(sess, room, item) {
     const msg = room.history.find(m => m.id === item.id && m.epoch === room.epoch);
     if (!msg || msg.from === mySlotId) return {error:'invalid_receipt'};
     const state = room.receipts.get(msg);
-    const level = item.read === true ? 2 : 1;
+    // Monotone receipts. 1.5 permits expiry without disclosing a read.
+    const level = item.read === true ? 2 : msg.expireSecAfterRead && item.expireOnDelivery === true ? 1.5 : 1;
     if (state && level > (state.get(mySlotNum) || 0)) {
       state.set(mySlotNum, level);
       const target = parseSlotId(msg.from);
       sendToSlot(room, target, {type:'receipt', id:msg.id, epoch:msg.epoch,
-        from:mySlotId, read:level === 2});
+        from:mySlotId, read:level === 2, expireOnDelivery:level === 1.5});
       // Older clients only understand the original read marker.
       if (level === 2 && !room.slots[target]?.recovery) {
         sendToSlot(room, target, {type:'read', peer:mySlotId, upto:msg.id});
       }
-      if (msg.expireSecAfterRead && level === 2 && !msg.burnAt &&
-          room.slots.every((slot, i) => !slot || i === target || state.get(i) === 2)) {
+      if (msg.expireSecAfterRead && level > 1 && !msg.burnAt &&
+          room.slots.every((slot, i) => !slot || i === target || state.get(i) > 1)) {
         msg.burnAt = Date.now() + msg.expireSecAfterRead * 1000;
       }
     }
@@ -1513,7 +1553,7 @@ function syncStream(sess, room, write) {
       if (!state?.has(sess.slot)) missing.push(msg);
     } else if (state) {
       for (const [slot, level] of state) {
-        receipts.push({id:msg.id, from:toSlotId(slot, room.groupMax), read:level === 2});
+        receipts.push({id:msg.id, from:toSlotId(slot, room.groupMax), read:level === 2, expireOnDelivery:level === 1.5});
       }
     }
   }
@@ -1540,8 +1580,8 @@ function handleStream(req, res, url) {
   // BEFORE writing the SSE response headers — the client surfaces
   // 'too-many-streams' instead of seeing an empty/half-open stream.
   const xff = req.headers['x-forwarded-for'];
-  const ip = (typeof xff === 'string' ? xff.split(',')[0].trim() : '')
-          || req.socket.remoteAddress || 'unknown';
+  const ip = rateId((typeof xff === 'string' ? xff.split(',')[0].trim() : '')
+          || req.socket.remoteAddress || 'unknown');
   // If the same session already has a live SSE stream open, evict it FIRST
   // and synchronously reclaim its IP-counter slot. Otherwise the new stream
   // races the displaced stream's late (or never-firing, if CDN dropped the
@@ -1637,19 +1677,12 @@ function handleStream(req, res, url) {
 // FAIL-CLOSED admin auth (audit fix): the relay used to fall back to the
 // public string literal 'nee2p-admin-local' when ADMIN_KEY was unset — anyone
 // who read the source had full remote admin (stats, delete-room, tunnel).
-// Now: no ADMIN_KEY ⇒ every /r/admin/* answers 403 admin-disabled. Operators
-// who want auto-generated keys can set ADMIN_KEY_AUTOGEN=1 (a random key is
-// minted at boot and logged once).
+// Disable administration without an explicit secret. Ignore the old
+// deployment template values, even on hosts using an old compose file.
 function resolveAdminKey() {
-  if (process.env.ADMIN_KEY) return process.env.ADMIN_KEY;
-  if (process.env.ADMIN_KEY_AUTOGEN === '1') {
-    if (!resolveAdminKey._gen) {
-      resolveAdminKey._gen = crypto.randomBytes(24).toString('hex');
-      console.log('[info] ADMIN_KEY_AUTOGEN=1 — generated ephemeral admin key: ' + resolveAdminKey._gen);
-    }
-    return resolveAdminKey._gen;
-  }
-  return null;
+  const key = process.env.ADMIN_KEY;
+  if (!key || !key.trim() || ['change-me-to-a-long-random-string','nee2p-admin-local'].includes(key)) return null;
+  return key;
 }
 function adminAuthOk(req) {
   const k = resolveAdminKey();
@@ -1684,7 +1717,7 @@ function handleAdminStats(req, res) {
       if (room.isSlotOnline(i)) onlineCount++;
     }
 
-    roomList.push({
+    if (process.env.ADMIN_ROOM_DETAILS === '1') roomList.push({
       id: room.id,
       createdAt: room.createdAt,
       expiresAt: room.expiresAt,
@@ -2234,8 +2267,8 @@ setInterval(() => {
 
 server.listen(PORT, HOST, () => {
   console.log(`Nee2P. running at http://${HOST}:${PORT}`);
-  if (!process.env.ADMIN_KEY) {
-    console.warn('[warn] ADMIN_KEY env not set — /r/admin/* is DISABLED (fail-closed). ' +
-      'Set ADMIN_KEY to enable it, or ADMIN_KEY_AUTOGEN=1 for a random boot-time key.');
+  if (!resolveAdminKey()) {
+    console.warn('[warn] ADMIN_KEY missing or invalid — /r/admin/* is DISABLED (fail-closed). ' +
+      'Set a unique ADMIN_KEY to enable it.');
   }
 });

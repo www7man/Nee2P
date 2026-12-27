@@ -111,7 +111,7 @@
     const room = (opts && opts.room) || null;
     if (!room) {
       // Relay needs a room hash, not just a phrase — the caller derives it
-      // (sha256 of phrase+password). Fail loudly so misuse is obvious.
+      // from the room phrase. Fail loudly so misuse is obvious.
       handle._emitPhase('failed');
       handle._emitDrop('relay-needs-room');
       handle.send = () => {};
@@ -161,7 +161,7 @@
     });
 
     let dropped = false;
-    const client = Nee2PWS.createClient({ room, handlers: wrapped });
+    const client = Nee2PWS.createClient({ room, password:opts.password, handlers: wrapped });
 
     handle.send = (msg) => {
       if (dropped) return;

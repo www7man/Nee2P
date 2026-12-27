@@ -196,15 +196,6 @@
 
   input::placeholder, textarea::placeholder { color: var(--tx-40); }
 
-  /* Screen-privacy: when the tab loses focus, blur chat message bubbles +
-     the share-code card. Reveals nothing readable to an over-the-shoulder
-     glance or to an OS app-switcher preview. Inputs and timer stay readable. */
-  body.is-blurred [data-mid],
-  body.is-blurred [data-mid] *,
-  body.is-blurred [data-share-card] {
-    filter: blur(14px) saturate(0.4);
-  }
-  [data-mid], [data-share-card] { transition: filter 0.18s ease; }
 </style>
 <link rel="stylesheet" href="shell.css">
 </head>
@@ -254,19 +245,7 @@
 </script>
 
 <script>
-// Screen-privacy: toggle body.is-blurred whenever the tab loses focus
-// or visibility (e.g. switching apps on mobile — iOS will snapshot the
-// blurred state for the app-switcher preview).
-(function () {
-  function setBlur(on) {
-    document.body.classList.toggle('is-blurred', !!on);
-  }
-  document.addEventListener('visibilitychange', function () {
-    setBlur(document.visibilityState !== 'visible');
-  });
-  window.addEventListener('blur',  function () { setBlur(true); });
-  window.addEventListener('focus', function () { setBlur(false); });
-})();
+// The privacy controller manages focus and background masking.
 </script>
 
 <script>
@@ -358,6 +337,7 @@ window.addEventListener('error', function (e) {
 <script src="vendor/bip39-en.js"></script>
 <!-- QR code generator (qrcode-generator@1.4.4) for share-via-QR. -->
 <script src="vendor/qrcode.min.js"></script>
+<script src="vendor/jsQR.js"></script>
 <script src="crypto.js"></script>
 <!--
   Opt-in "Remember me on this device" persistence layer. Loaded AFTER crypto.js
@@ -398,6 +378,7 @@ window.addEventListener('error', function (e) {
 
 <!-- Parser order matters. Babel runs after the dictionary is available. -->
 <script type="text/babel" src="nee2p-ui.jsx"></script>
+<script type="text/babel" src="privacy.jsx"></script>
 <script type="text/babel" src="nee2p-screens.jsx"></script>
 <script type="text/babel" src="nee2p-app.jsx"></script>
 </body>

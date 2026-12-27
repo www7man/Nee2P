@@ -329,6 +329,9 @@ function ModeFallbackModal({ info, onRetry, onSwitchRelay, onCancel }) {
 }
 
 function App() {
+  const privacy = window.NeePrivacy.usePrivacy();
+  const privacyRef = React.useRef(privacy);
+  privacyRef.current = privacy;
   // i18n shortcut for the whole App scope. THE v0.9.21 i18n pass failed
   // precisely because tr() was called here without this declaration (the only
   // `tr` in the file lived in another component → ReferenceError on the
@@ -936,13 +939,14 @@ function App() {
 
   // Only acknowledge successful decryption. A lost receipt may cause a
   // replay, so remember the exact IDs (also after local burn) in this tab.
-  function acknowledge(id, epoch, read = false) {
+  function acknowledge(id, epoch, read = false, expireOnDelivery = false) {
     if (epoch !== currentEpochRef.current || !wsRef.current) return;
     const previous = receivedIds.current.get(id);
     const seen = read || previous === 'read';
-    receivedIds.current.set(id, seen ? 'read' : 'delivered');
+    const privateTimer = previous === 'private-timer' || expireOnDelivery;
+    receivedIds.current.set(id, privateTimer ? 'private-timer' : previous === 'private' ? 'private' : seen ? 'read' : 'delivered');
     if (receivedIds.current.size > 2000) receivedIds.current.delete(receivedIds.current.keys().next().value);
-    wsRef.current.send({type:'receipt', id, epoch, read:seen});
+    wsRef.current.send({type:'receipt', id, epoch, read:seen && privacyRef.current.prefs.read, expireOnDelivery:privateTimer});
   }
 
   // remote deletion arriving via SSE / poll
@@ -1015,7 +1019,7 @@ function App() {
   // already mark-read on focus). On fire, drop the message locally AND tell
   // the peer to drop it too — covers the race where the sender had the tab
   // closed and never saw our read receipt to start their own timer.
-  const maybeArmReceiverBurn = React.useCallback((msgId, fromSlot, ttlSec) => {
+  const maybeArmReceiverBurn = React.useCallback((msgId, fromSlot, ttlSec, fromDelivery = false) => {
     if (!msgId || !ttlSec) return;
     // Only arm for msgs we received from any peer (not our own echoes).
     const fromNum = coerceSlot(fromSlot);
@@ -1024,7 +1028,7 @@ function App() {
     // Defer the actual countdown until the tab is focused — that's when we'd
     // also fire the read receipt. If we're not focused, just stash the args
     // and (re)check on visibility/messages effect.
-    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+    if (!fromDelivery && typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
     const t = setTimeout(() => {
       burnTimersRef.current.delete(msgId);
       setMessages(prev => prev.filter(m => m.id !== msgId));
@@ -1251,6 +1255,10 @@ function App() {
       let mergedBlob = blob;
       if (blob && innerBlobMeta) {
         mergedBlob = { ...blob };
+        if (typeof innerBlobMeta.mime === 'string') mergedBlob.mime = innerBlobMeta.mime;
+        if (typeof innerBlobMeta.kind === 'string') mergedBlob.kind = innerBlobMeta.kind;
+        if (Number.isFinite(innerBlobMeta.size)) mergedBlob.size = innerBlobMeta.size;
+        if (Number.isFinite(innerBlobMeta.durationMs)) mergedBlob.durationMs = innerBlobMeta.durationMs;
         if (typeof innerBlobMeta.name === 'string') mergedBlob.name = innerBlobMeta.name;
         if (typeof innerBlobMeta.thumb === 'string') mergedBlob.thumb = innerBlobMeta.thumb;
         if (Array.isArray(innerBlobMeta.waveform)) mergedBlob.waveform = innerBlobMeta.waveform;
@@ -1278,7 +1286,12 @@ function App() {
           reactions,
         }];
       });
-      if (fromNum !== mySlotRef.current) acknowledge(item.id, item.epoch);
+      if (fromNum !== mySlotRef.current) {
+        // With receipts off, do not signal the time of viewing, even via deletion.
+        const earlyTimer = !!ttl && !privacyRef.current.prefs.read;
+        acknowledge(item.id, item.epoch, false, earlyTimer);
+        if (earlyTimer) maybeArmReceiverBurn(item.id, item.from, ttl, true);
+      }
     } catch (err) {
       // AES-GCM tag mismatch — wrong key (e.g. picked the legacy pairwise key
       // for a sender-key msg from a freshly-rotated sender). Surface as
@@ -1446,7 +1459,7 @@ function App() {
       const slot = coerceSlot(row.from);
       if (slot === null || slot === mySlotRef.current) continue;
       if (!updates.has(row.id)) updates.set(row.id, []);
-      updates.get(row.id).push([slot, row.read ? 2 : 1]);
+      updates.get(row.id).push([slot, row.read ? 2 : row.expireOnDelivery ? 1.5 : 1]);
     }
     setMessages(prev => prev.map(m => {
       if (m._epoch !== epoch || !updates.has(m.id) || !m.targets?.length) return m;
@@ -1455,7 +1468,7 @@ function App() {
         if (m.targets.includes(slot)) receipts[slot] = Math.max(level, receipts[slot] || 0);
       }
       return {...m, receipts, delivered:m.targets.every(i => receipts[i] >= 1),
-        seen:m.targets.every(i => receipts[i] === 2)};
+        expiryReady:m.targets.every(i => receipts[i] > 1), seen:m.targets.every(i => receipts[i] === 2)};
     }));
   }
 
@@ -1718,7 +1731,9 @@ function App() {
   // Recompute the safety-numbers fingerprints shown in the chat header modal.
   // Returns an Array of {slot, label, words, hex, hasKem} — one per peer we
   // currently have keys for. The modal renders tabs.
+  const fingerprintRun = React.useRef(0);
   const recomputeSafetyFingerprint = React.useCallback(async () => {
+    const run = ++fingerprintRun.current;
     const myPub = myKeyPairRef.current && myKeyPairRef.current.pubKey;
     if (!myPub) { setSafetyFingerprint(null); return; }
     const myKem = myKemKeypairRef.current && myKemKeypairRef.current.pubKey;
@@ -1744,7 +1759,8 @@ function App() {
         console.warn('safetyNumber failed for slot', slotNum, e && e.message ? e.message : e);
       }
     }
-    setSafetyFingerprint(out.length ? out : null);
+    if (run === fingerprintRun.current && myPub === myKeyPairRef.current?.pubKey)
+      setSafetyFingerprint(out.length ? out : null);
   }, []);
 
   // peer-pubkey event handler: store the peer's X25519 + KEM pubkey, derive
@@ -1780,6 +1796,7 @@ function App() {
       } catch {}
     }
 
+    if (changed) setSafetyFingerprint(prev => prev?.filter(fp=>fp.slot!==slotNum) || null);
     // Bump the room epoch tracker — currentEpoch is used to tag outbound
     // messages and to label sender-key distributions.
     if (epoch > currentEpochRef.current) {
@@ -1958,7 +1975,7 @@ function App() {
   // the live refs; the only argument is the original phrase string (whatever
   // the user typed) and the password — both need to be the ORIGINALS so the
   // restore path can re-derive the session from scratch via deriveKey +
-  // passwordSlotHash. Idempotent: safe to call on every epoch bump.
+  // loginHash. Idempotent: safe to call on every epoch bump.
   const persistSessionSnapshot = React.useCallback(async (phraseStr, pwdStr, ttlMs, expiresAt) => {
     if (!window.Nee2PPersist) return false;
     const enabled = await window.Nee2PPersist.isEnabled();
@@ -2001,7 +2018,6 @@ function App() {
     const cancelled = {ok: false, reason: 'cancelled'};
     const derived = await Nee2PCrypto.deriveKey(hash);
     if (!active()) return cancelled;
-    const passwordHash = opts.directPhrase ? null : await Nee2PCrypto.passwordSlotHash(hash, pwd);
     // Require both cryptographic primitives before claiming a slot. Publish our
     // public keys only after both local keypairs have been generated.
     let kp, kkp;
@@ -2067,7 +2083,7 @@ function App() {
         done({ ok: false, reason: 'timeout' });
       }, 30000);
       cancelClaim.current = () => done(cancelled);
-      const claimRequest = { type: 'claim', passwordHash };
+      const claimRequest = { type:'claim' };
       if (opts.ttlMs)      claimRequest.ttlMs      = opts.ttlMs;
       if (opts.groupMax)   claimRequest.groupMax   = opts.groupMax;
       if (pubKeyB64)       claimRequest.pubKey     = pubKeyB64;
@@ -2437,6 +2453,8 @@ function App() {
     }
     setBusy(false);
     if (r.reason === 'cancelled') return;
+    if (r.reason === 'argon-required') { setFlowError(tr('flow.argon_required')); return; }
+    if (r.reason === 'login-version') { setFlowError(tr('flow.login_version')); return; }
     if (r.reason === 'crypto-required') { setFlowError(tr('flow.crypto_required')); return; }
     if (!r.ok) {
       setFlowError(r.reason === 'locked'
@@ -2491,6 +2509,8 @@ function App() {
     }
     setBusy(false);
     if (r.reason === 'cancelled') return;
+    if (r.reason === 'argon-required') { setFlowError(tr('flow.argon_required')); return; }
+    if (r.reason === 'login-version') { setFlowError(tr('flow.login_version')); return; }
     if (r.reason === 'crypto-required') { setFlowError(tr('flow.crypto_required')); return; }
     if (!r.ok) {
       if (r.reason === 'locked') setScreen('locked');
@@ -2736,14 +2756,7 @@ function App() {
   //   • ct  — the AES-GCM-encrypted JSON wrapper carrying time + private
   //           blobMeta (`name`, `thumb`, `waveform`). Empty for legacy peers,
   //           but on this codebase every send now carries the wrapper.
-  //   • blob — ONLY the envelope-required fields the relay needs to route /
-  //            the receiver needs BEFORE decryption (to decide whether to
-  //            render as image vs file before the bytes land).
-  //
-  // Splits `extra` into:
-  //   envelopeMeta = {mime, size, kind, durationMs}  → server-visible
-  //   privateMeta  = {name, thumb, waveform}         → encrypted inside ct
-  //
+  //   • blob — only the random blobId is needed for routing.
   // File bytes and the private metadata envelope use independent fresh IVs.
   async function _encryptAndUploadBlob(rawBuf, extra) {
     if (!wsRef.current || !wsRef.current.uploadBlob) throw new Error('no-client');
@@ -2767,10 +2780,10 @@ function App() {
     const envelopeMeta = { blobId: upRes.blobId };
     const privateMeta = {};
     if (extra) {
-      if (typeof extra.mime === 'string')  envelopeMeta.mime = extra.mime;
-      if (typeof extra.size === 'number')  envelopeMeta.size = extra.size;
-      if (typeof extra.kind === 'string')  envelopeMeta.kind = extra.kind;
-      if (typeof extra.durationMs === 'number') envelopeMeta.durationMs = extra.durationMs;
+      if (typeof extra.mime === 'string')  privateMeta.mime = extra.mime;
+      if (typeof extra.size === 'number')  privateMeta.size = extra.size;
+      if (typeof extra.kind === 'string')  privateMeta.kind = extra.kind;
+      if (typeof extra.durationMs === 'number') privateMeta.durationMs = extra.durationMs;
       if (typeof extra.name === 'string'   && extra.name)   privateMeta.name = extra.name;
       if (typeof extra.thumb === 'string'  && extra.thumb)  privateMeta.thumb = extra.thumb;
       if (Array.isArray(extra.waveform)    && extra.waveform.length) privateMeta.waveform = extra.waveform;
@@ -2778,7 +2791,7 @@ function App() {
     // Wire-format refactor: ct now carries the JSON wrapper (with time and
     // privateMeta) rather than being empty. Receiver JSON.parses, pulls the
     // blobMeta fields onto the local message, and merges with the envelope's
-    // blob{blobId, mime, size, kind, durationMs}.
+    // blob{blobId}.
     const wrapperPlain = JSON.stringify({
       text: '', time,
       ...(Object.keys(privateMeta).length ? { blobMeta: privateMeta } : {}),
@@ -2967,8 +2980,10 @@ function App() {
   };
 
   const markRead = React.useCallback(m => {
-    if (receivedIds.current.get(m.id) !== 'delivered') return;
-    acknowledge(m.id, m._epoch, true);
+    const state = privacyRef.current;
+    if (state.locked || state.open || receivedIds.current.get(m.id) !== 'delivered') return;
+    if (state.prefs.read) acknowledge(m.id, m._epoch, true);
+    else receivedIds.current.set(m.id,'private');
     if (m.expireSecAfterRead) maybeArmReceiverBurn(m.id, m.side, m.expireSecAfterRead);
   }, [maybeArmReceiverBurn]);
 
@@ -2978,7 +2993,7 @@ function App() {
     if (!pendingSenderBurnRef.current.size) return;
     for (const m of messages) {
       const ttl = pendingSenderBurnRef.current.get(m.id);
-      if (!ttl || !m.seen) continue;
+      if (!ttl || !(m.seen || m.expiryReady)) continue;
       pendingSenderBurnRef.current.delete(m.id);
       maybeArmSenderBurn(m.id, ttl);
     }
@@ -2991,10 +3006,21 @@ function App() {
     pendingSenderBurnRef.current.clear();
   }, []);
 
+  const wasTyping = React.useRef(false);
+  React.useEffect(() => {
+    const allowed = privacy.prefs.typing && !privacy.locked && !privacy.open;
+    if (!allowed && wasTyping.current) wsRef.current?.send({type:'typing',on:false});
+    if (!allowed) wasTyping.current = false;
+  }, [privacy.locked,privacy.open,privacy.prefs.typing]);
+
   // typing signal exposed via window for the chat input handler
   React.useEffect(() => {
     window.__nee2pTypingSend = (on) => {
-      if (wsRef.current) wsRef.current.send({ type: 'typing', on: !!on });
+      const state = privacyRef.current;
+      if (state.prefs.typing && !state.locked && !state.open && (on || wasTyping.current)) {
+        wasTyping.current = !!on;
+        wsRef.current?.send({type:'typing', on:!!on});
+      }
     };
     return () => { delete window.__nee2pTypingSend; };
   }, []);
@@ -3231,4 +3257,4 @@ function App() {
   );
 }
 
-ReactDOM.createRoot(document.getElementById('stage')).render(<App />);
+ReactDOM.createRoot(document.getElementById('stage')).render(<window.NeePrivacy.Root><App /></window.NeePrivacy.Root>);

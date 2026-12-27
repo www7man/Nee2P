@@ -794,8 +794,8 @@ node server.js
       <span lang="en">Server memory after a crash</span>
     </h4>
     <p class="dim">
-      <span lang="ru">Мы говорим, что не логируем — но извне это не подтвердить. Доверяйте RAM-only архитектуре или запустите свой сервер на машине, к которой имеете доступ.</span>
-      <span lang="en">We say we do not log — but that cannot be confirmed from outside. Trust the RAM-only architecture, or run your own server on a machine you control.</span>
+      <span lang="ru">Релей хранит комнаты в памяти. Системные ошибки, журналы прокси и резервные копии могут содержать метаданные соединений.</span>
+      <span lang="en">The relay stores rooms in memory. System errors, proxy logs and backups may retain connection metadata.</span>
     </p>
 
     <h4>
@@ -836,12 +836,20 @@ node server.js
     </p>
 
     <p class="faq-q">
+      <span lang="ru">Как проверить собеседника и приложение?</span>
+      <span lang="en">How can I verify my peer and the app?</span>
+    </p>
+    <p class="faq-a">
+      <span lang="ru">Сверьте QR или все 12 слов по отдельному доверенному каналу. Отметка относится к текущему ключу в этой вкладке. При смене ключа повторите сверку. PIN закрывает интерфейс. В разделе «Приватность» можно скачать контрольные суммы кэша для <a href="https://github.com/www7man/Nee2P/blob/main/REVIEW.md" rel="noopener" target="_blank">проверки релиза</a>.</span>
+      <span lang="en">Compare the QR or all 12 words over a separate trusted channel. Verification applies to the current key in this tab. Repeat after a key change. The PIN locks the interface. Download cache checksums under Privacy to <a href="https://github.com/www7man/Nee2P/blob/main/REVIEW.md" rel="noopener" target="_blank">check the release</a>.</span>
+    </p>
+    <p class="faq-q">
       <span lang="ru">Фраза улетает на сервер?</span>
       <span lang="en">Does the phrase leave the device?</span>
     </p>
     <p class="faq-a">
-      <span lang="ru">При входе в Relay браузер отправляет идентификатор <code>md5(phrase)</code>. Простую фразу можно угадать. Используйте случайный код и передайте его по доверенному каналу. При выборе «Запомнить» браузер сохраняет зашифрованные данные входа. Любой, у кого есть доступ к профилю, может вернуться в чат.</span>
-      <span lang="en">For Relay login the browser submits <code>md5(phrase)</code>. Weak phrases are guessable. Use the generated code and share it through a trusted channel. Remembering a room stores encrypted login details. Anyone with access to this profile may be able to reopen it.</span>
+      <span lang="ru">При входе в Relay браузер отправляет идентификатор <code>md5(phrase)</code>. Личный пароль для каждого места обрабатывается в браузере через Argon2id с отдельной солью (19 МиБ, 2 прохода, 1 поток). Релей видит результат. Простую фразу можно угадать. Используйте случайный код и передайте его по доверенному каналу. При выборе «Запомнить» браузер сохраняет зашифрованные данные входа. Любой, у кого есть доступ к профилю, может вернуться в чат.</span>
+      <span lang="en">For Relay login the browser submits <code>md5(phrase)</code>. The browser derives slot credentials from the personal password using Argon2id with a separate salt per slot (19 MiB, two passes, one lane). The relay sees the results. Weak phrases are guessable. Use the generated code and share it through a trusted channel. Remembering a room stores encrypted login details. Anyone with access to this profile may be able to reopen it.</span>
     </p>
 
     <p class="faq-q">

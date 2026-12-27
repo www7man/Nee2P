@@ -145,16 +145,19 @@
 
   async function disable() {
     _deviceKeyCache = null;
-    // Wipe both stores — sessions become unreadable without the deviceKey
-    // anyway, but we don't want stale records lingering after the user opts
-    // out (they'd contribute to storage quota and appear in dev tools).
-    await withStore(STORE_SES, 'readwrite', async (s) => {
-      return await asPromise(s.clear());
-    });
-    await withStore(STORE_META, 'readwrite', async (s) => {
-      return await asPromise(s.clear());
-    });
-    return true;
+    // Delete the credentials and the local device key in one transaction.
+    let db;
+    try {
+      db = await openDB();
+      return await new Promise((resolve, reject) => {
+        const transaction = db.transaction([STORE_SES, STORE_META], 'readwrite');
+        transaction.oncomplete = () => resolve(true);
+        transaction.onabort = transaction.onerror = () => reject(transaction.error);
+        transaction.objectStore(STORE_SES).clear();
+        transaction.objectStore(STORE_META).clear();
+      });
+    } catch { return false; }
+    finally { db?.close(); }
   }
 
   // ── save / load / list / forget ──────────────────────────
@@ -168,7 +171,7 @@
     try {
       // Phrase + password are stored as the original strings — they're not
       // hashes, because the caller (nee2p-app) needs to be able to feed them
-      // back into the join flow (which itself runs deriveKey + passwordSlotHash).
+      // back into the join flow (which itself runs deriveKey + loginHash).
       phraseEnv   = await HC.wrapWithDeviceKey(dk, String(rec.phrase   || ''));
       passwordEnv = await HC.wrapWithDeviceKey(dk, String(rec.password || ''));
     } catch (e) {

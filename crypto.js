@@ -40,7 +40,7 @@
 //   window.Nee2PCrypto.kemAvailable  = true | false
 //
 // The server never sees plaintext — it only relays {iv, ct} blobs, public keys,
-// KEM public keys, KEM ciphertexts, and SHA-256 passwordHashes.
+// KEM public keys, KEM ciphertexts, and login credentials. Treat the latter as sensitive.
 (function (g) {
   const enc = new TextEncoder();
   const dec = new TextDecoder();
@@ -161,9 +161,7 @@
     return new Uint8Array(ptBuf);
   }
 
-  // SHA-256 hex of an arbitrary string. Used to derive the per-slot
-  // passwordHash the relay uses for slot ownership: hex(SHA-256(roomId + '|' + password)).
-  // The server never sees the plaintext password.
+  // SHA-256 hex for public identifiers.
   async function sha256Hex(s) {
     const buf = await crypto.subtle.digest('SHA-256', enc.encode(String(s || '')));
     const a = new Uint8Array(buf);
@@ -172,8 +170,15 @@
     return h;
   }
 
-  async function passwordSlotHash(roomId, password) {
-    return sha256Hex(String(roomId || '') + '|' + String(password || ''));
+  // Login credentials are separate from chat keys. No fast-hash fallback.
+  async function loginHash(password, salt, domain) {
+    if (!g.argon2?.hash || !/^[0-9a-f]{32}$/.test(salt)) throw new Error('argon2-required');
+    const result = await g.argon2.hash({
+      pass:password, salt:domain + ':' + salt, type:g.argon2.ArgonType.Argon2id,
+      time:2, mem:19456, parallelism:1, hashLen:32,
+    });
+    if (result.hash?.length !== 32) throw new Error('argon2-failed');
+    return _bytesToHex(result.hash);
   }
 
   // ── X25519 ephemeral keypair ──────────────────────────────
@@ -682,7 +687,7 @@
     deriveKey,
     encrypt, decrypt,
     encryptBytes, decryptBytes,
-    sha256Hex, passwordSlotHash,
+    sha256Hex, loginHash,
     generateEphemeralKeypair, derivePeerKey,
     // ML-KEM-768 post-quantum hybrid
     generateKemKeypair, kemEncapsulate, kemDecapsulate,

@@ -1,0 +1,39 @@
+name: Sign client release
+on:
+  push:
+    tags: ['v[0-9]*']
+permissions: {}
+jobs:
+  client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check version and reproduce archive
+        run: |
+          version=$(python3 -c 'import json;print(json.load(open("package.json"))["version"])')
+          case "$GITHUB_REF_NAME" in
+            "v$version") ;;
+            "v$version"-rc.[0-9]*) echo "PRERELEASE=--prerelease" >> "$GITHUB_ENV" ;;
+            *) exit 1 ;;
+          esac
+          python3 tools/release.py
+          python3 tools/release.py --out "$RUNNER_TEMP/check"
+          cmp "dist/nee2p-$version.zip" "$RUNNER_TEMP/check/nee2p-$version.zip"
+      - name: Sign provenance with GitHub Actions
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: dist/*.zip
+      - name: Publish verified client archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.zip --verify-tag ${PRERELEASE:-} --title "Nee2P $GITHUB_REF_NAME" \
+            --notes "Signed client build. Verification and privacy limits: https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/REVIEW.md"

@@ -5,11 +5,11 @@
 // proxy / CDN that doesn't pass the WebSocket Upgrade header.
 //
 // Protocol:
-//   PUT   {basePath}r/claim  {room, passwordHash, ttlMs?}
+//   PUT   {basePath}r/slot-salts, then /r/claim with Argon2id credentials
 //   PUT   {basePath}r/send   {token, type, ...payload}
 //   GET   {basePath}r/stream?v=2  (bearer token in the Authorization header)
 (function (g) {
-  function createClient({ room, handlers = {} }) {
+  function createClient({ room, password, handlers = {} }) {
     const basePath = location.pathname.replace(/[^/]*$/, '');
     const origin = location.origin;
     const queue = [];                  // queued sends until we have a token
@@ -165,7 +165,25 @@
       if (obj.type === 'claim') {
         if (claimSent) return;
         claimSent = true;
-        const payload = { room, passwordHash: obj.passwordHash, recovery:true };
+        // No account names. Each slot has its own random salt, including
+        // empty slots so this endpoint never discloses occupancy or group size.
+        const challenge = await post('slot-salts', {room});
+        if (stopped) return;
+        const salts = challenge?.salts;
+        const fail = reason => dispatch({type:'claim-result', ok:false, reason});
+        if (!challenge?.ok || !Array.isArray(salts) || ![1,8].includes(salts.length)) {
+          return fail(challenge?.reason || 'login-version');
+        }
+        const hashes = [];
+        try {
+          for (const salt of salts) {
+            if (stopped) return;
+            hashes.push(await g.Nee2PCrypto.loginHash(password, salt, 'nee2p.login.v2:' + room));
+          }
+        } catch { return fail('argon-required'); }
+        if (stopped) return;
+        password = null;
+        const payload = { room, login:{salt:salts[0], hashes}, recovery:true };
         if (obj.ttlMs)     payload.ttlMs     = obj.ttlMs;
         // groupMax MUST ride along: the server defaults missing groupMax to 2,
         // so dropping it here silently turned every "4/6/8-slot" creation into
@@ -181,7 +199,11 @@
           return;
         }
         token = out.sessionToken;
-        if (out.recovery) resume = { ...payload, resume:true, createdAt:out.createdAt };
+        if (out.recovery) {
+          const slot = out.slot === 'A' ? 0 : out.slot === 'B' ? 1 : out.slot;
+          const {login, ...fields} = payload;
+          resume = { ...fields, passwordHash:hashes[slot], resume:true, createdAt:out.createdAt };
+        }
         dispatch({
           type: 'room-state', exists: true,
           createdAt: out.createdAt, expiresAt: out.expiresAt, ttlMs: out.ttlMs,
@@ -335,6 +357,7 @@
     function close() {
       if (stopped) return;
       stopped = true;
+      password = null;
       resume = null;
       window.removeEventListener('pagehide', unloadHandler);
       window.removeEventListener('pageshow', wake);
@@ -418,9 +441,7 @@
       if (!token) throw new Error('not-claimed');
       const body = bytes instanceof Uint8Array ? bytes
         : (bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : new Uint8Array(bytes));
-      const u = origin + basePath + 'r/blob'
-        + '?mime='  + encodeURIComponent(mime || 'application/octet-stream')
-        + '&size='  + String(body.length);
+      const u = origin + basePath + 'r/blob';
       const r = await fetchBlobWithRetry(u, {
         method: 'PUT',
         headers: {
