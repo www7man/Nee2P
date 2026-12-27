@@ -1,6 +1,6 @@
 // sw.js — only public app assets. One namespace per deployment path.
 const CACHE_PREFIX = 'nee2p:' + self.registration.scope + ':';
-const CACHE_VERSION = CACHE_PREFIX + 'v47-0.9.33';
+const CACHE_VERSION = CACHE_PREFIX + 'v48-0.9.34';
 const PRECACHE_URLS = [
   './',
   './index.html',

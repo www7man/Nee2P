@@ -182,6 +182,7 @@
     // exposes send/close — so attachments threw 'no-client' and images never
     // uploaded or rendered. Bind only what the client actually has (the WS
     // transport has no blob API).
+    if (client.reconnect) handle.reconnect = client.reconnect;
     if (client.enablePush) handle.enablePush = client.enablePush;
     if (typeof client.uploadBlob === 'function') handle.uploadBlob = client.uploadBlob.bind(client);
     if (typeof client.downloadBlob === 'function') handle.downloadBlob = client.downloadBlob.bind(client);

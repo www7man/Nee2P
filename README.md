@@ -52,6 +52,27 @@ Sessions are identified by a secret phrase. Share the phrase out-of-band; the se
 
 ---
 
+## Connection recovery
+
+In Relay mode, use the circular arrow in the chat toolbar to reconnect without
+reloading. Pending text and drafts live only in the open tab. The client retries
+an incomplete key exchange at roughly 2, 5 and 10 seconds, then every 15 seconds.
+Green requires a peer key and confirmation for the current sender key. Older
+clients without confirmations are shown as unconfirmed. Compare fingerprints
+separately to verify identity.
+
+One tick means accepted for delivery, two mean the recipient client reported
+successful decryption, and green means the bubble entered a visible chat.
+Each receipt covers a single message. Group receipts require all recipients
+at send time. These are client reports relayed as metadata. They do not prove
+that a person read a message or downloaded an attachment.
+
+The v2 event stream restores the participant list, per-message receipts and
+unconfirmed ciphertext from the current room epoch. Recovery is limited to the
+live relay's RAM history (1,000 messages or 4 MiB per room, whichever comes
+first). Closing a tab, changing membership or restarting the relay may make
+messages unavailable. Direct has no relay history.
+
 ## How it compares
 
 |                            |  Nee2P  | Session | SimpleX | Briar |

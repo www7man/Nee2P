@@ -350,6 +350,10 @@ class Room {
     this.sessions = new Map();          // sessionToken → SessionEntry (for HTTP)
     this.history = [];                  // full conversation log (RAM-only)
     this.historyBytes = 0;
+    // Keyed by the history item itself. Receipts disappear on eviction or
+    // deletion and are never included in a peer's message envelope.
+    this.receipts = new WeakMap();
+    this.deleted = new Set();
     // Encrypted blobs (images / files / voice). Keys are random hex blobIds.
     // Insertion order = LRU order (Map preserves it). When room hits the
     // per-room cap we evict from the head until back under.
@@ -700,6 +704,7 @@ function listPeersFor(room, mySlotNum) {
       slot: toSlotId(i, room.groupMax),
       pubKey: s.pubKey || null,
       kemPubKey: s.kemPubKey || null,
+      recovery: !!s.recovery,
     });
   }
   return peers;
@@ -727,6 +732,7 @@ function broadcastPubKeyChange(room) {
         peer: toSlotId(target, room.groupMax),
         pubKey: t.pubKey || null,
         kemPubKey: t.kemPubKey || null,
+        recovery: !!t.recovery,
         epoch,
       };
       sendToSlot(room, recipient, ev);
@@ -864,6 +870,18 @@ async function handleClaim(req, res) {
   // but if we observed them here as existing they wouldn't decrement either.)
   const existedBefore = rooms.has(room);
 
+  // A sleeping tab may outlive its short-lived HTTP token. Resume only
+  // the exact room and key pair. Never create a room or displace a newer tab.
+  if (body.resume === true) {
+    const current = rooms.get(room);
+    const slot = current?.slots.find(s => s && s.passwordHash === body.passwordHash);
+    if (!current || current.expiresAt <= Date.now() || current.createdAt !== body.createdAt || !slot) {
+      return sendJSON(res, 200, {ok:false, reason:'resume-unavailable'});
+    }
+    if (!slot.pubKey || slot.pubKey !== body.pubKey || slot.kemPubKey !== body.kemPubKey) {
+      return sendJSON(res, 200, {ok:false, reason:'session-replaced'});
+    }
+  }
   const out = performClaim(room, body);
   if (!out.result.ok) return sendJSON(res, 200, out.result);
 
@@ -881,6 +899,7 @@ async function handleClaim(req, res) {
     }
   }
 
+  out.room.slots[out.slot].recovery = body.recovery === true;
   // create HTTP session
   const token = crypto.randomBytes(16).toString('hex');
   const sess = {
@@ -928,8 +947,9 @@ async function handleClaim(req, res) {
     });
   }
 
-  const reply = { ...out.result, sessionToken: token };
-  if (out.batch && out.batch.length) reply.batch = out.batch;
+  const reply = { ...out.result, sessionToken: token, recovery: true };
+  // v2 sends eligible history only on the authenticated stream.
+  if (!body.recovery && out.batch && out.batch.length) reply.batch = out.batch;
   if (out.room.isPaired()) reply.pairedAt = out.room.pairedAt;
   sendJSON(res, 200, reply);
 }
@@ -1028,7 +1048,7 @@ async function handleNoteGet(req, res) {
   return sendJSON(res, 200, out);
 }
 
-const CHAT_EVENTS = new Set(['msg', 'typing', 'key-req', 'delete', 'read',
+const CHAT_EVENTS = new Set(['key-ready', 'receipt', 'msg', 'typing', 'key-req', 'delete', 'read',
   'kem-ct', 'react', 'sender-key', 'signal']);
 
 async function handleSend(req, res) {
@@ -1090,6 +1110,38 @@ function handleOne(sess, room, item) {
   const mySlotNum = sess.slot;                       // number
   const mySlotId = toSlotId(mySlotNum, room.groupMax);
 
+  if (item.type === 'key-ready') {
+    const to = parseSlotId(item.toSlot);
+    if (to === null || !room.slots[to] || to === mySlotNum || item.epoch !== room.epoch ||
+        !Number.isSafeInteger(item.senderKeyEpoch)) return {error:'invalid_confirmation'};
+    sendToSlot(room, to, {type:'key-ready', from:mySlotId, epoch:room.epoch,
+      senderKeyEpoch:item.senderKeyEpoch});
+    return null;
+  }
+
+  if (item.type === 'receipt') {
+    if (item.epoch !== room.epoch || typeof item.id !== 'string') return {error:'invalid_receipt'};
+    const msg = room.history.find(m => m.id === item.id && m.epoch === room.epoch);
+    if (!msg || msg.from === mySlotId) return {error:'invalid_receipt'};
+    const state = room.receipts.get(msg);
+    const level = item.read === true ? 2 : 1;
+    if (state && level > (state.get(mySlotNum) || 0)) {
+      state.set(mySlotNum, level);
+      const target = parseSlotId(msg.from);
+      sendToSlot(room, target, {type:'receipt', id:msg.id, epoch:msg.epoch,
+        from:mySlotId, read:level === 2});
+      // Older clients only understand the original read marker.
+      if (level === 2 && !room.slots[target]?.recovery) {
+        sendToSlot(room, target, {type:'read', peer:mySlotId, upto:msg.id});
+      }
+      if (msg.expireSecAfterRead && level === 2 && !msg.burnAt &&
+          room.slots.every((slot, i) => !slot || i === target || state.get(i) === 2)) {
+        msg.burnAt = Date.now() + msg.expireSecAfterRead * 1000;
+      }
+    }
+    return null;
+  }
+
   if (item.type === 'msg') {
     if (typeof item.iv !== 'string' || typeof item.ct !== 'string') return { error: 'invalid_payload' };
     // Per-message ciphertext cap. ~48000 base64 chars ≈ 36KB binary — fits
@@ -1115,6 +1167,7 @@ function handleOne(sess, room, item) {
     }
     // A response can be lost after a successful write. A retry of the
     // same envelope acknowledges the original without a second broadcast.
+    if (room.deleted.has(id)) return { error:'deleted' };
     const prior = room.history.find(x => x.id === id);
     if (prior) {
       if (prior.from === mySlotId && prior.ct === item.ct && prior.iv === item.iv) return id;
@@ -1172,6 +1225,7 @@ function handleOne(sess, room, item) {
     }
     // Reactions live on the stored item so the restore-batch sees them too.
     stored.reactions = {};
+    room.receipts.set(stored, new Map());
     appendHistory(room, stored);
     // Broadcast the msg to everyone EXCEPT the sender.
     broadcastToOthers(room, mySlotNum, { type: 'msg', ...stored });
@@ -1191,7 +1245,10 @@ function handleOne(sess, room, item) {
     // the RECEIVER ask the sender to re-ship: the recipient of this broadcast
     // simply re-sends their current sender-key (already wrapped for each
     // peer). Like 'typing': ephemeral, never stored in history, no secrets.
-    broadcastToOthers(room, mySlotNum, { type: 'key-req', from: mySlotId });
+    const event = {type:'key-req', from:mySlotId};
+    const to = parseSlotId(item.toSlot);
+    if (to === null) broadcastToOthers(room, mySlotNum, event);
+    else if (room.slots[to] && to !== mySlotNum) sendToSlot(room, to, event);
     return null;
   }
 
@@ -1203,9 +1260,7 @@ function handleOne(sess, room, item) {
     // rooms); coerce both sides to numeric slots before comparing.
     const ownerSlotNum = parseSlotId(room.history[idx].from);
     if (ownerSlotNum === null || ownerSlotNum !== mySlotNum) return { error: 'not_owned' };
-    const dropped = room.history.splice(idx, 1)[0];
-    room.historyBytes -= dropped.bytes;
-    broadcastToOthers(room, mySlotNum, { type: 'msg-delete', id: item.id });
+    removeMessage(room, idx);
     return null;
   }
 
@@ -1429,6 +1484,45 @@ async function handlePoll(req, res, url) {
   sendJSON(res, 200, { ok: true, events });
 }
 
+function removeMessage(room, index) {
+  const [msg] = room.history.splice(index, 1);
+  room.historyBytes -= msg.bytes;
+  room.deleted.add(msg.id);
+  if (room.deleted.size > MAX_HISTORY_ITEMS) room.deleted.delete(room.deleted.values().next().value);
+  broadcastAll(room, { type:'msg-delete', id:msg.id }, null);
+}
+
+// The room's bounded history is authoritative. Losing a TCP write cannot
+// count as delivery. Never replay a past membership's messages or keys.
+function syncStream(sess, room, write) {
+  const peers = listPeersFor(room, sess.slot);
+  write({type:'peer-state', slots:room.occupants(), paired:room.isPaired()});
+  for (const p of peers) {
+    write({type:'peer-pubkey', peer:p.slot, pubKey:p.pubKey, kemPubKey:p.kemPubKey,
+      epoch:room.epoch, recovery:p.recovery});
+  }
+  for (const p of peers) {
+    write({type:'peer-online', peer:p.slot, online:room.isSlotOnline(parseSlotId(p.slot))});
+  }
+  const mine = toSlotId(sess.slot, room.groupMax);
+  const missing = [], receipts = [];
+  for (const msg of room.history) {
+    if (msg.epoch !== room.epoch || msg.burnAt <= Date.now()) continue;
+    const state = room.receipts.get(msg);
+    if (msg.from !== mine) {
+      if (!state?.has(sess.slot)) missing.push(msg);
+    } else if (state) {
+      for (const [slot, level] of state) {
+        receipts.push({id:msg.id, from:toSlotId(slot, room.groupMax), read:level === 2});
+      }
+    }
+  }
+  if (room.deleted.size) write({type:'removed', ids:[...room.deleted]});
+  if (missing.length) write({type:'msg-batch', items:missing});
+  if (receipts.length) write({type:'receipt-batch', epoch:room.epoch, items:receipts});
+  write({type:'synced', epoch:room.epoch});
+}
+
 // SSE — a single long-lived connection. Server flushes each event the moment
 // it happens, so multi-message bursts arrive with zero per-event gap.
 function handleStream(req, res, url) {
@@ -1461,9 +1555,10 @@ function handleStream(req, res, url) {
     try { oldRes.end(); } catch {}
     if (!oldRes.__nee2pIpDecremented) {
       oldRes.__nee2pIpDecremented = true;  // sentinel so the late onClose is a no-op
-      const prev = activeStreamsByIp.get(ip) || 0;
-      if (prev <= 1) activeStreamsByIp.delete(ip);
-      else activeStreamsByIp.set(ip, prev - 1);
+      const oldIp = oldRes.__nee2pIp;
+      const prev = activeStreamsByIp.get(oldIp) || 0;
+      if (prev <= 1) activeStreamsByIp.delete(oldIp);
+      else activeStreamsByIp.set(oldIp, prev - 1);
     }
   }
   const currentStreams = activeStreamsByIp.get(ip) || 0;
@@ -1471,6 +1566,7 @@ function handleStream(req, res, url) {
     return sendJSON(res, 429, { ok: false, reason: 'too-many-streams' });
   }
   activeStreamsByIp.set(ip, currentStreams + 1);
+  res.__nee2pIp = ip;
 
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -1479,9 +1575,17 @@ function handleStream(req, res, url) {
     'X-Accel-Buffering': 'no', // ask nginx-style proxies not to buffer chunks
   });
   res.write('retry: 1500\n\n');                          // EventSource auto-reconnect delay
-  // flush any buffered events first
-  for (const ev of sess.pendingEvents.splice(0)) {
-    res.write('data: ' + JSON.stringify(ev) + '\n\n');
+  const write = ev => res.write('data: ' + JSON.stringify(ev) + '\n\n');
+  const pending = sess.pendingEvents.splice(0);
+  if (url.searchParams.get('v') === '2') {
+    syncStream(sess, room, write);
+    // Roster, messages and receipts above supersede queued copies. Keep
+    // handshake packets and other ephemeral events in their original order.
+    for (const ev of pending) {
+      if (!['msg','receipt','peer-pubkey','peer-online','peer-state','msg-delete'].includes(ev.type)) write(ev);
+    }
+  } else {
+    for (const ev of pending) write(ev);
   }
   // (Stale-stream eviction already happened above, before the cap check,
   // so the IP counter stays in sync with the actual number of live streams.)
@@ -2109,6 +2213,9 @@ setInterval(() => {
   }
   for (const [id, room] of rooms) {
     if (room.expiresAt <= now) { destroyRoom(id); continue; }
+    for (let i = room.history.length - 1; i >= 0; i--) {
+      if (room.history[i].burnAt <= now) removeMessage(room, i);
+    }
     // An already idle session is excluded by isSlotOnline() even before
     // deletion, so comparing that value before/after deletion misses logout.
     const expiredSlots = new Set();

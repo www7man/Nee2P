@@ -247,3 +247,30 @@ button:disabled { cursor: default; }
   :root { --sheet: #111728; --lens: linear-gradient(#202a41, #151c30); }
   .home-scroll::before { display: none; }
 }
+
+.link-state { color: #ffd69b; font-size: 12px; margin-top: 3px; line-height: 1.25; }
+.link-state[data-state="ready"] { color: #8ff2d1; }
+.link-state[data-state="waiting"] { color: #b4bfd5; }
+.link-state[data-state="lost"] { color: #ffacac; }
+.restore-link, .reconnect-bar button {
+  color: #d6eaff; background: var(--lens); border: 1px solid #abcfff30;
+  border-radius: 13px; cursor: pointer; min-height: 40px;
+}
+.restore-link { width: 40px; display: grid; place-items: center; }
+.restore-link:active { transform: scale(.95); }
+.reconnect-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  margin: 8px 12px 0; padding: 6px 8px 6px 14px; border-radius: 18px;
+  box-shadow: var(--rim); background: var(--sheet); color: #ffdfaa;
+  font-size: 13px; line-height: 1.35;
+}
+.reconnect-bar button { flex-shrink: 0; padding: 5px 10px; font-size: inherit; }
+.message-receipt { margin-left: 5px; font-weight: 700; letter-spacing: -2px; padding-right: 2px; }
+.message-receipt[data-status="read"] {
+  color: #126043; background: #a8ffda; border-radius: 6px; padding: 1px 5px 1px 3px;
+}
+@media (max-width: 380px) {
+  .reconnect-bar { flex-wrap: wrap; font-size: 12px; }
+  .chat-tools { gap: 4px !important; }
+  .chat-tools > button { width: 36px !important; }
+}

@@ -157,6 +157,8 @@ function dispatchWireToHandlers(msg, handlers) {
     case 'read':        return handlers.onRead?.(msg);
     case 'react':       return handlers.onReact?.(msg);
     case 'typing':      return handlers.onTyping?.(msg);
+    case 'receipt':     return handlers.onReceipt?.(msg);
+    case 'key-ready':   return handlers.onKeyReady?.(msg);
     case 'key-req':     return handlers.onKeyReq?.(msg);
     case 'signal':      return handlers.onSignal?.(msg);
     case 'peer-state':  return handlers.onPeerState?.(msg);
@@ -222,7 +224,7 @@ async function openTransportForMode(mode, room, password, handlers) {
           ok: true, groupMax: 2, slot: remote === 'A' ? 'B' : 'A',
           createdAt, expiresAt: createdAt + ttlMs, paired: true, epoch: 1,
           slots: { A: claimed, B: claimed },
-          peers: [{ slot: remote, pubKey: packet.pubKey, kemPubKey: packet.kemPubKey }],
+          peers: [{ slot: remote, pubKey: packet.pubKey, kemPubKey: packet.kemPubKey, recovery: packet.recovery }],
         });
         handlers.onPeerOnline({peer: remote, online: true});
         handlers.onConnectionStatus('live');
@@ -230,7 +232,7 @@ async function openTransportForMode(mode, room, password, handlers) {
         return;
       }
       if (!active) return;
-      if (!['msg','received','delete','read','typing','key-req','sender-key','kem-ct','react','signal'].includes(packet.type)) return;
+      if (!['msg','receipt','key-ready','received','delete','read','typing','key-req','sender-key','kem-ct','react','signal'].includes(packet.type)) return;
       if (packet.type === 'received') { handlers.onMsgStored({id: packet.id}); return; }
       if (packet.type === 'react') {
         const key = packet.msgId + ':' + packet.emoji;
@@ -251,7 +253,7 @@ async function openTransportForMode(mode, room, password, handlers) {
       close() { clearTimeout(expiryTimer); channel.close(); },
       send(m) {
         // Explicit allowlist: only the public halves of the chat keypairs.
-        if (m.type === 'claim') return write({ type:'intro', pubKey:m.pubKey, kemPubKey:m.kemPubKey });
+        if (m.type === 'claim') return write({ type:'intro', recovery:true, pubKey:m.pubKey, kemPubKey:m.kemPubKey });
         if (m.type !== 'ack' && active) return write(m);
       }
     };
@@ -463,8 +465,9 @@ function App() {
   // safetyFingerprint: Array<{ slot: number, label: string, words: string[12],
   //                            hex: string, hasKem: boolean }>  | null
   const [safetyFingerprint, setSafetyFingerprint] = React.useState(null);
-  const ackQueueRef = React.useRef([]);
-  const ackTimerRef = React.useRef(null);
+  const receivedIds = React.useRef(new Map());
+  const synced = React.useRef(false);
+  const [links, setLinks] = React.useState({});
   const [activeHash, setActiveHash] = React.useState('');
   // mySlot is now a NUMBER 0..groupMax-1. The wire format can still be 'A'/'B'
   // for 2-party rooms — see slotForWire().
@@ -772,7 +775,7 @@ function App() {
   // expireSecAfterRead (10|60|3600) — that's a deliberate usability/metadata
   // tradeoff, same shape as replyTo.
   const burnTimersRef = React.useRef(new Map());
-  // Map<msgId, expireSecAfterRead>. Senders register here until peerLastReadId
+  // Map<msgId, expireSecAfterRead>. Senders register here until a receipt
   // catches up, then we move the entry into burnTimersRef as a live timeout.
   const pendingSenderBurnRef = React.useRef(new Map());
 
@@ -887,9 +890,9 @@ function App() {
     setCanDeliver(false);
     setMessages([]); setChatBanner(null);
     setConnStatus('live');
-    setPeerLastReadIds(new Map());
-    ackQueueRef.current = [];
-    if (ackTimerRef.current) { clearTimeout(ackTimerRef.current); ackTimerRef.current = null; }
+    synced.current = false;
+    setLinks({});
+    receivedIds.current.clear();
     try {
       if (burnTimersRef && burnTimersRef.current) {
         for (const t of burnTimersRef.current.values()) clearTimeout(t);
@@ -931,17 +934,16 @@ function App() {
     }
   }, [cleanupConnection]);
 
-  // ack helper: batch acks every 200ms
-  const queueAck = (id) => {
-    ackQueueRef.current.push(id);
-    if (ackTimerRef.current) return;
-    ackTimerRef.current = setTimeout(() => {
-      const ids = ackQueueRef.current;
-      ackQueueRef.current = [];
-      ackTimerRef.current = null;
-      if (ids.length && wsRef.current) wsRef.current.send({ type: 'ack', ids });
-    }, 200);
-  };
+  // Only acknowledge successful decryption. A lost receipt may cause a
+  // replay, so remember the exact IDs (also after local burn) in this tab.
+  function acknowledge(id, epoch, read = false) {
+    if (epoch !== currentEpochRef.current || !wsRef.current) return;
+    const previous = receivedIds.current.get(id);
+    const seen = read || previous === 'read';
+    receivedIds.current.set(id, seen ? 'read' : 'delivered');
+    if (receivedIds.current.size > 2000) receivedIds.current.delete(receivedIds.current.keys().next().value);
+    wsRef.current.send({type:'receipt', id, epoch, read:seen});
+  }
 
   // remote deletion arriving via SSE / poll
   const ingestDelete = React.useCallback((id) => {
@@ -1034,7 +1036,7 @@ function App() {
   }, [mySlot]);
 
   // SENDER side: arm the moment we learn the peer has read our msg (the
-  // peerLastReadId watcher in the effect below calls this).
+  // exact receipt watcher in the effect below calls this).
   const maybeArmSenderBurn = React.useCallback((msgId, ttlSec) => {
     if (!msgId || !ttlSec) return;
     if (burnTimersRef.current.has(msgId)) return;
@@ -1149,6 +1151,11 @@ function App() {
     // OR on a restore-batch (carries whatever state the relay knows).
     const reactions = (item.reactions && typeof item.reactions === 'object') ? item.reactions : {};
     const fromNum = coerceSlot(item.from);
+    if (receivedIds.current.has(item.id)) {
+      acknowledge(item.id, item.epoch);
+      return;
+    }
+    const source = wsRef.current;
     const pick = pickKeyForItem(item);
     if (!pick && item.epoch < currentEpochRef.current) return;
 
@@ -1200,8 +1207,7 @@ function App() {
           reactions,
         }];
       });
-      queueAck(item.id);
-      if (ttl) maybeArmReceiverBurn(item.id, item.from, ttl);
+
       return;
     }
 
@@ -1252,6 +1258,7 @@ function App() {
       // Prefer the encrypted-inside time over the server-stamped envelope time
       // (which is only there for legacy compat). Fall back to item.time, then
       // local clock as a last resort.
+      if (source !== wsRef.current || item.epoch < currentEpochRef.current) return;
       const displayTime = innerTime || item.time || nowHHMM();
       setMessages(prev => {
         if (prev.some(m => m.id === item.id)) return prev;
@@ -1271,8 +1278,7 @@ function App() {
           reactions,
         }];
       });
-      queueAck(item.id);
-      if (ttl) maybeArmReceiverBurn(item.id, item.from, ttl);
+      if (fromNum !== mySlotRef.current) acknowledge(item.id, item.epoch);
     } catch (err) {
       // AES-GCM tag mismatch — wrong key (e.g. picked the legacy pairwise key
       // for a sender-key msg from a freshly-rotated sender). Surface as
@@ -1291,8 +1297,7 @@ function App() {
           reactions,
         }];
       });
-      queueAck(item.id);
-      if (ttl) maybeArmReceiverBurn(item.id, item.from, ttl);
+
     }
   }, []);
 
@@ -1419,27 +1424,69 @@ function App() {
     return entry;
   }
 
+  function recipients() {
+    return [...peerKeysRef.current].filter(([,peer]) => peer.pubKey).map(([slot]) => slot);
+  }
+
   function markDelivery(id, delivery) {
     const item = outbox.current.get(id);
     if (!item) return;
     item.delivery = delivery;
     if (delivery === 'stored') outbox.current.delete(id);
-    setMessages(prev => prev.map(m => m.id === id ? { ...m, delivery } : m));
+    const sent = delivery === 'sending' ? {targets:recipients(), _epoch:item.packet.epoch} : {};
+    setMessages(prev => prev.map(m => m.id === id ? { ...m, delivery, ...sent } : m));
+  }
+
+  // A message receipt covers one ID, never an earlier gap in the stream.
+  // Receipts from a different room generation cannot advance this one.
+  function applyReceipts(items, epoch) {
+    if (epoch !== currentEpochRef.current) return;
+    const updates = new Map();
+    for (const row of items) {
+      const slot = coerceSlot(row.from);
+      if (slot === null || slot === mySlotRef.current) continue;
+      if (!updates.has(row.id)) updates.set(row.id, []);
+      updates.get(row.id).push([slot, row.read ? 2 : 1]);
+    }
+    setMessages(prev => prev.map(m => {
+      if (m._epoch !== epoch || !updates.has(m.id) || !m.targets?.length) return m;
+      const receipts = {...m.receipts};
+      for (const [slot, level] of updates.get(m.id)) {
+        if (m.targets.includes(slot)) receipts[slot] = Math.max(level, receipts[slot] || 0);
+      }
+      return {...m, receipts, delivered:m.targets.every(i => receipts[i] >= 1),
+        seen:m.targets.every(i => receipts[i] === 2)};
+    }));
+  }
+
+  function peerReady(peer) {
+    return !!peer?.senderKey && peer.senderRoomEpoch === currentEpochRef.current &&
+      (!peer.recovery || peer.confirmed === mySenderKeyEpochRef.current);
   }
 
   function readyToDeliver() {
-    if (!mySenderKeyRef.current) return false;
+    if (!synced.current || !mySenderKeyRef.current) return false;
     for (const slot of onlineSlots.current) {
-      const peer = peerKeysRef.current.get(slot);
-      if (peer?.senderKey && peer.senderRoomEpoch === currentEpochRef.current) return true;
+      if (peerReady(peerKeysRef.current.get(slot))) return true;
     }
     return false;
+  }
+
+  function updateLinks() {
+    const state = {};
+    for (const slot of onlineSlots.current) {
+      const peer = peerKeysRef.current.get(slot);
+      state[slot] = peerReady(peer) ? (peer.recovery ? 'ready' : 'legacy')
+        : peer?.attempt ? 'recovering' : 'joining';
+    }
+    setLinks(state);
   }
 
   const draining = React.useRef(null);
   async function flushOutbox() {
     const client = wsRef.current;
     const ready = !!client && readyToDeliver();
+    updateLinks();
     setCanDeliver(ready);
     if (!ready || draining.current === client) return;
     draining.current = client;
@@ -1485,12 +1532,14 @@ function App() {
     }
   }
 
-  function acceptSenderKey(peer, raw, version, epoch) {
-    if (epoch !== currentEpochRef.current || epoch !== peer.pairwiseEpoch ||
+  function acceptSenderKey(slot, peer, raw, version, epoch) {
+    if (peerKeysRef.current.get(slot) !== peer || epoch !== currentEpochRef.current || epoch !== peer.pairwiseEpoch ||
         (peer.senderRoomEpoch === epoch && version < peer.senderKeyEpoch)) return false;
     peer.senderKey = raw;
     peer.senderKeyEpoch = version;
     peer.senderRoomEpoch = epoch;
+    if (peer.recovery) wsRef.current?.send({type:'key-ready',
+      toSlot:slotForWire(slot, groupMaxRef.current), epoch, senderKeyEpoch:version});
     flushOutbox();
     return true;
   }
@@ -1528,7 +1577,7 @@ function App() {
         for (const env of pendingSks) {
           try {
             const raw = await Nee2PCrypto.unwrapSenderKey(k, env.ivB64, env.ctB64);
-            acceptSenderKey(peer, raw, env.senderKeyEpoch, env.epoch);
+            acceptSenderKey(slotNum, peer, raw, env.senderKeyEpoch, env.epoch);
           } catch (e) {
             console.warn('drain unwrapSenderKey failed:', e && e.message ? e.message : e);
           }
@@ -1623,27 +1672,48 @@ function App() {
   const REKEY_BANNER_SENTINEL = '__rekeying__';
   const rekeyBannerText = ((window.Nee2Pi18n && window.Nee2Pi18n.t('chat.rekeying')) || 'Восстанавливаем шифрование — сообщения придут сразу после…');
 
-  // KEY HEARTBEAT (v0.9.31): re-ship our sender-key to every peer we hold a
-  // pairwise key with, once per 45s while the chat screen is up. Belt-and-
-  // suspenders for every "lost key" variant (stream hiccup at ship time,
-  // missed online/typing triggers, both-sides-continuous-online deadlock):
-  // applySenderKey accepts same-epoch retransmits and replays pending
-  // buffers, so a periodic cheap re-ship heals silently. Tiny traffic cost.
-  React.useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const iv = setInterval(() => {
-      if (!wsRef.current) return;
-      for (const [slotNum, peer] of peerKeysRef.current.entries()) {
-        if (!peer || !peer.pairwiseKey) continue;
-        const now = Date.now();
-        if (peer._lastHeartbeatReshipAt && now - peer._lastHeartbeatReshipAt < 45000) continue;
-        peer._lastHeartbeatReshipAt = now;
-        peer.sentSenderKey = -1; // bypass per-epoch dedupe once
-        shipSenderKeyToPeer(slotNum, currentEpochRef.current).catch(() => {});
-      }
-    }, 45000);
-    return () => clearInterval(iv);
+  // A queued HTTP write does not prove that the other tab opened the
+  // envelope. Only repeat the current handshake, never an entire send batch.
+  const reship = React.useCallback((slot, peer) => {
+    const epoch = currentEpochRef.current;
+    if (peer.kemPacket?.epoch === epoch) wsRef.current?.send(peer.kemPacket);
+    peer.sentSenderKey = -1;
+    shipSenderKeyToPeer(slot, epoch);
   }, [shipSenderKeyToPeer]);
+
+  React.useEffect(() => {
+    if (screen !== 'chat') return;
+    const timer = setInterval(() => {
+      if (!wsRef.current || !synced.current) return;
+      const now = Date.now();
+      for (const slot of onlineSlots.current) {
+        const peer = peerKeysRef.current.get(slot);
+        if (!peer || peerReady(peer) || now < peer.retryAt) continue;
+        peer.attempt = (peer.attempt || 0) + 1;
+        // First at 2s, then 5s, 10s and every 15s while still unconfirmed.
+        peer.retryAt = now + (peer.attempt === 1 ? 3000 : peer.attempt === 2 ? 5000 : 15000);
+        reship(slot, peer);
+        if (!peer.senderKey) wsRef.current.send({type:'key-req',
+          toSlot:slotForWire(slot, groupMaxRef.current)});
+        if (peer.attempt === 1) updateLinks();
+      }
+    }, 500);
+    return () => clearInterval(timer);
+  }, [screen, reship]);
+
+  function recoverChat() {
+    const client = wsRef.current;
+    if (!client) return;
+    if (client.reconnect) {
+      client.reconnect();
+      return;
+    }
+    for (const slot of onlineSlots.current) {
+      const peer = peerKeysRef.current.get(slot);
+      if (peer) reship(slot, peer);
+    }
+    client.send({type:'key-req'});
+  }
 
   // Recompute the safety-numbers fingerprints shown in the chat header modal.
   // Returns an Array of {slot, label, words, hex, hasKem} — one per peer we
@@ -1687,13 +1757,14 @@ function App() {
   // higher-numbered slot's pubkey. Generalises slot-A-canonical from 2-party:
   // for each pair, exactly one side does encap and ships the ct, the other
   // waits for it. Symmetric so both arrive at the same shared.
-  const applyPeerPubKey = React.useCallback(async (peerSlotId, peerPubB64, peerKemPubB64, epoch) => {
+  const applyPeerPubKey = React.useCallback(async (peerSlotId, peerPubB64, peerKemPubB64, epoch, recovery) => {
     if (typeof epoch !== 'number') return;
     if (epoch < currentEpochRef.current) return;
     const slotNum = coerceSlot(peerSlotId);
     if (slotNum === null) return;
     if (slotNum === mySlotRef.current) return;          // ignore self-echoes
     const peer = ensurePeer(slotNum);
+    if (typeof recovery === 'boolean') peer.recovery = recovery;
 
     let changed = false;
     if (peerPubB64) {
@@ -1723,6 +1794,9 @@ function App() {
         other.kemShared = null;
         other.pairwiseKey = null;
         other.kemPacket = null;
+        other.confirmed = null;
+        other.attempt = 0;
+        other.retryAt = Date.now() + 2000;
       }
       for (const [slot, items] of pendingDecryptRef.current) {
         const keep = items.filter(it => it.epoch >= epoch);
@@ -1834,13 +1908,14 @@ function App() {
       // when the pairwise key lands. We piggyback on pendingDecryptRef by
       // namespacing under a synthetic id.
       const list = pendingDecryptRef.current.get(`sk:${fromNum}`) || [];
+      if (list.length >= 8) list.shift();
       list.push({ ivB64, ctB64, senderKeyEpoch, epoch });
       pendingDecryptRef.current.set(`sk:${fromNum}`, list);
       return;
     }
     try {
       const raw = await Nee2PCrypto.unwrapSenderKey(peer.pairwiseKey, ivB64, ctB64);
-      if (acceptSenderKey(peer, raw, senderKeyEpoch, epoch)) {
+      if (acceptSenderKey(fromNum, peer, raw, senderKeyEpoch, epoch)) {
         await replayPendingFor(fromNum);
         // Also drain any buffered WebRTC signals from this peer — they were
         // held back because we didn't have their sender-key yet.
@@ -1853,6 +1928,7 @@ function App() {
       // the FIX 11 drain in recomputePairwiseKey can retry it the next
       // time our pairwise refreshes.
       const list = pendingDecryptRef.current.get(`sk:${fromNum}`) || [];
+      if (list.length >= 8) list.shift();
       list.push({ ivB64, ctB64, senderKeyEpoch, epoch });
       pendingDecryptRef.current.set(`sk:${fromNum}`, list);
       console.warn('unwrapSenderKey failed:', e && e.message ? e.message : e);
@@ -2031,7 +2107,7 @@ function App() {
             if (epoch > currentEpochRef.current) currentEpochRef.current = epoch;
             enqueue(async () => {
               for (const p of m.peers) {
-                await applyPeerPubKey(p.slot, p.pubKey, p.kemPubKey, epoch);
+                await applyPeerPubKey(p.slot, p.pubKey, p.kemPubKey, epoch, p.recovery);
               }
             });
           }
@@ -2075,29 +2151,22 @@ function App() {
         onPeerOnline: (m) => enqueue(() => {
           const slotNum = coerceSlot(m.peer);
           if (slotNum === null) return;
-          if (m.online) onlineSlots.current.add(slotNum);
-          else onlineSlots.current.delete(slotNum);
-          flushOutbox();
-          setPeerOnline(prev => {
-            const next = new Map(prev);
-            next.set(slotNum, !!m.online);
-            return next;
-          });
+          const peer = ensurePeer(slotNum);
           if (m.online) {
-            // KEY-RESHIP on presence: if the peer's stream dropped while our
-            // sender-key event was in flight, they buffer every subsequent
-            // message as "pending key" — silently. Online-status events are
-            // NOT encrypted, which is why the peer still sees us online and
-            // even typing, while encrypted msgs never render. A peer-online
-            // means their stream is (re)established: reset the idempotency
-            // guard and re-ship the key. On arrival their buffered messages
-            // replay (applySenderKey → replayPendingFor).
-            const peer = peerKeysRef.current.get(slotNum);
-            if (peer && peer.pairwiseKey) {
-              peer.sentSenderKey = -1; // bypass the per-epoch dedupe once
-              shipSenderKeyToPeer(slotNum, currentEpochRef.current).catch(() => {});
+            onlineSlots.current.add(slotNum);
+            peer.attempt = 0;
+            peer.retryAt = Date.now() + 2000;
+            if (peer.wasOnline) {
+              peer.confirmed = null;
+              reship(slotNum, peer);
             }
+            peer.wasOnline = true;
+          } else {
+            onlineSlots.current.delete(slotNum);
+            peer.confirmed = null;
           }
+          flushOutbox();
+          setPeerOnline(prev => new Map(prev).set(slotNum, !!m.online));
           if (!m.online) {
             setPeerTyping(prev => {
               if (!prev.get(slotNum)) return prev;
@@ -2110,7 +2179,7 @@ function App() {
         onPeerPubkey: (m) => {
           // Derive a new pairwise key for this epoch & ship our sender key.
           // Serialized so any following msg/msg-batch waits.
-          enqueue(() => applyPeerPubKey(m.peer, m.pubKey, m.kemPubKey, m.epoch));
+          enqueue(() => applyPeerPubKey(m.peer, m.pubKey, m.kemPubKey, m.epoch, m.recovery));
         },
         onKemCt: (m) => {
           // Post-quantum: peer (initiator slot) shipped ML-KEM ciphertext.
@@ -2137,25 +2206,21 @@ function App() {
             for (const it of m.items) await ingestMessage(it);
           });
         },
-        onKeyReq: (m) => {
-          // A peer is buffering our messages pending-key — re-ship our
-          // sender-key right now (throttled 15s). The peer's own reship
-          // triggers (typing/online) can't help when THEY lost OUR key: only
-          // we can resend it. This closes the loop both ways.
-          let slotNum = coerceSlot(m.from);
-          if (slotNum === null && groupMaxRef.current === 2 && mySlotRef.current !== null) {
-            slotNum = mySlotRef.current === 0 ? 1 : 0;
-          }
-          if (slotNum === null || slotNum === mySlotRef.current) return;
-          const peer = peerKeysRef.current.get(slotNum);
-          if (!peer || !peer.pairwiseKey) return;
+        onKeyReady: m => enqueue(() => {
+          const peer = peerKeysRef.current.get(coerceSlot(m.from));
+          if (!peer || m.epoch !== currentEpochRef.current ||
+              m.senderKeyEpoch !== mySenderKeyEpochRef.current) return;
+          peer.confirmed = m.senderKeyEpoch;
+          flushOutbox();
+        }),
+        onKeyReq: m => enqueue(() => {
+          const slot = coerceSlot(m.from);
+          const peer = peerKeysRef.current.get(slot);
           const now = Date.now();
-          if (peer._lastKeyReqReshipAt && now - peer._lastKeyReqReshipAt < 15000) return;
-          peer._lastKeyReqReshipAt = now;
-          if (peer.kemPacket?.epoch === currentEpochRef.current) wsRef.current?.send(peer.kemPacket);
-          peer.sentSenderKey = -1; // bypass per-epoch dedupe once
-          shipSenderKeyToPeer(slotNum, currentEpochRef.current).catch(() => {});
-        },
+          if (!peer || now - (peer.lastRequest || 0) < 1500) return;
+          peer.lastRequest = now;
+          reship(slot, peer);
+        }),
         onTyping: (m) => {
           // Legacy 2-party: no `from` field. Map to peerSlot for that case.
           let slotNum = coerceSlot(m.from);
@@ -2168,41 +2233,27 @@ function App() {
             next.set(slotNum, !!m.on);
             return next;
           });
-          // KEY-RESHIP on typing: typing events are UNencrypted, so they keep
-          // arriving even when our sender-key was lost to a stream hiccup —
-          // the exact "I see them typing but no messages arrive" deadlock.
-          // The peer typing means a message is coming: opportunistically
-          // re-ship our key (throttled to once per 20s per peer) so their
-          // buffered messages can decrypt. applySenderKey accepts same-epoch
-          // retransmits and replays the pending buffer, so this heals both
-          // sides without recreating the room. Complements the peer-online
-          // trigger (which never fires when both sides stayed online).
-          if (m.on) {
-            const now = Date.now();
-            const peer = peerKeysRef.current.get(slotNum);
-            if (peer && peer.pairwiseKey) {
-              if (!peer._lastKeyReshipAt || now - peer._lastKeyReshipAt > 20000) {
-                peer._lastKeyReshipAt = now;
-                peer.sentSenderKey = -1; // bypass per-epoch dedupe once
-                shipSenderKeyToPeer(slotNum, currentEpochRef.current).catch(() => {});
-              }
-            }
-          }
         },
-        onMsgDelete: (m) => { ingestDelete(m.id); },
-        onRead: (m) => {
-          if (!m.upto) return;
-          let slotNum = coerceSlot(m.peer);
-          if (slotNum === null && groupMaxRef.current === 2 && mySlotRef.current !== null) {
-            slotNum = mySlotRef.current === 0 ? 1 : 0;
+        onMsgDelete: m => enqueue(() => ingestDelete(m.id)),
+        onRemoved: m => enqueue(() => {
+          const ids = new Set(m.ids);
+          setMessages(prev => prev.filter(msg => !ids.has(msg.id)));
+          for (const [slot, list] of pendingDecryptRef.current) {
+            if (typeof slot === 'number') pendingDecryptRef.current.set(slot, list.filter(msg => !ids.has(msg.id)));
           }
-          if (slotNum === null) return;
-          setPeerLastReadIds(prev => {
-            const next = new Map(prev);
-            next.set(slotNum, m.upto);
-            return next;
-          });
-        },
+          for (const id of ids) {
+            clearTimeout(burnTimersRef.current.get(id));
+            burnTimersRef.current.delete(id);
+            pendingSenderBurnRef.current.delete(id);
+            outbox.current.delete(id);
+          }
+        }),
+        onReceipt: m => enqueue(() => applyReceipts([m], m.epoch)),
+        onReceiptBatch: m => enqueue(() => applyReceipts(m.items, m.epoch)),
+        onRead: m => enqueue(() => {
+          // Older clients send a single read pointer. Only trust its exact ID.
+          applyReceipts([{id:m.upto, from:m.peer, read:true}], currentEpochRef.current);
+        }),
         onReact: (m) => { ingestReact(m.msgId, m.emoji, m.from, m.op); },
         onSessionReplaced: () => resetAll(tr('chat.replaced')),
         onRoomExpired: () => {
@@ -2212,7 +2263,13 @@ function App() {
           try { forgetSessionRecord(roomIdRef.current); } catch {}
           resetAll(tr('expired.reason_timer_reset'));
         },
-        onConnectionStatus: (state) => { setConnStatus(state); },
+        onConnectionStatus: state => {
+          setConnStatus(state);
+          enqueue(() => {
+            synced.current = state === 'live';
+            flushOutbox();
+          });
+        },
         onClose: (info) => {
           // Pre-paired drop: just resolve the claim promise with a failure
           // reason so the create/join flow can surface a flow-level error.
@@ -2746,7 +2803,7 @@ function App() {
     // renders the thumb/name/waveform immediately without round-tripping.
     const mergedBlob = { ...envelopeMeta, ...privateMeta };
     const local = {
-      id, side: mySlotRef.current, text: '', time, delivery: 'sending',
+      id, side: mySlotRef.current, text: '', time, delivery: 'sending', targets:recipients(),
       at: Date.now(),                       // client-side ingest ts (see ingestMessage)
       blob: mergedBlob, _epoch: epoch, _iv: ivB64,
       _senderKeyEpoch: senderKeyEpoch, _from: mySlotRef.current,
@@ -2909,124 +2966,23 @@ function App() {
     pendingSenderBurnRef.current.delete(id);
   };
 
-  // Read receipts — peer tells us "I've seen everything up to <id>". For
-  // groups: Map<slotNum, msgId>. "Read by all" = the latest msg id is in
-  // peerLastReadIds for every CLAIMED peer slot.
-  const [peerLastReadIds, setPeerLastReadIds] = React.useState(new Map());
-  const markRead = React.useCallback((upto) => {
-    if (!wsRef.current || !upto) return;
-    wsRef.current.send({ type: 'read', upto });
-  }, []);
+  const markRead = React.useCallback(m => {
+    if (receivedIds.current.get(m.id) !== 'delivered') return;
+    acknowledge(m.id, m._epoch, true);
+    if (m.expireSecAfterRead) maybeArmReceiverBurn(m.id, m.side, m.expireSecAfterRead);
+  }, [maybeArmReceiverBurn]);
 
-  // SENDER-side burn arming: when ANY peer's lastReadId advances, walk our
-  // pending map and arm timers for items that are now covered by all peers.
-  // In 2-party that simplifies to "the single peer has read", same as before.
-  // For groups we burn only once everybody who's currently online+claimed has
-  // confirmed reading. (If a peer is offline → no burn yet; they'll burn on
-  // catch-up when they ack.)
-  //
-  // Perf: this effect originally re-walked the entire pending map on every
-  // `messages` change — i.e. every keystroke (typing-indicator) or live-now
-  // tick. Two guards:
-  //   1. If pending map is empty → nothing to arm. Bail before scanning.
-  //   2. Track the previous peerLastReadIds "signature" and bail if unchanged
-  //      AND no new pending entries were added since last run. (When pending
-  //      grows we still re-scan, because a fresh send might already be read.)
-  const lastPeerReadSigRef = React.useRef('');
-  const lastPendingSizeRef = React.useRef(0);
+  // An unread gap must not start a burn timer just because a later
+  // message was visible. In groups wait for this message's recipients.
   React.useEffect(() => {
-    if (pendingSenderBurnRef.current.size === 0) {
-      lastPendingSizeRef.current = 0;
-      return;
+    if (!pendingSenderBurnRef.current.size) return;
+    for (const m of messages) {
+      const ttl = pendingSenderBurnRef.current.get(m.id);
+      if (!ttl || !m.seen) continue;
+      pendingSenderBurnRef.current.delete(m.id);
+      maybeArmSenderBurn(m.id, ttl);
     }
-    if (peerLastReadIds.size === 0) return;
-    // Build a cheap signature of peer read-pointers to detect "nothing
-    // changed since last run" — skip when neither read-pointers nor pending
-    // set size differ.
-    const sig = Array.from(peerLastReadIds.entries())
-      .map(([k, v]) => k + ':' + v).sort().join('|');
-    const pendingSize = pendingSenderBurnRef.current.size;
-    if (sig === lastPeerReadSigRef.current && pendingSize === lastPendingSizeRef.current) {
-      return;
-    }
-    lastPeerReadSigRef.current = sig;
-    lastPendingSizeRef.current = pendingSize;
-
-    const myNum = mySlotRef.current;
-    // Build the set of peer slots we need ACK from. Default: everyone we
-    // have a read-pointer for. (A safer model would require ALL claimed
-    // peers including silent ones, but that'd never burn if anyone left.)
-    const needAck = Array.from(peerLastReadIds.keys()).filter(s => s !== myNum);
-    if (needAck.length === 0) return;
-    for (const [id, ttl] of pendingSenderBurnRef.current) {
-      const mineIdx = messages.findIndex(x => x.id === id);
-      if (mineIdx < 0) continue;
-      let allRead = true;
-      for (const peerSlot of needAck) {
-        const upto = peerLastReadIds.get(peerSlot);
-        const readIdx = upto ? messages.findIndex(x => x.id === upto) : -1;
-        if (readIdx < 0 || readIdx < mineIdx) { allRead = false; break; }
-      }
-      if (allRead) {
-        pendingSenderBurnRef.current.delete(id);
-        maybeArmSenderBurn(id, ttl);
-      }
-    }
-    // Update size after possible deletions so the next run's "did pending
-    // grow?" check is accurate.
-    lastPendingSizeRef.current = pendingSenderBurnRef.current.size;
-  }, [peerLastReadIds, messages, maybeArmSenderBurn]);
-
-  // Backward-compat single-peer read id used by ChatScreen's existing read-
-  // receipt math. For 2-party rooms this is just the peer's value; for groups
-  // we return the LAST id that ALL peers have ack'd (sliding "read by all"
-  // pointer), enabling the ✓✓ blue marker only when truly read by everyone.
-  const peerLastReadIdAggregate = React.useMemo(() => {
-    if (peerLastReadIds.size === 0) return null;
-    if (groupMax === 2) {
-      // single peer
-      const v = peerLastReadIds.values().next().value;
-      return v || null;
-    }
-    // group: find the highest-indexed msg in `messages` that every peer in
-    // peerLastReadIds has read up to (or past).
-    const myNum = mySlotRef.current;
-    const peers = participants.filter(p => p.claimed && p.slot !== myNum).map(p => p.slot);
-    if (peers.length === 0) return null;
-    let best = null;
-    let bestIdx = -1;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const id = messages[i].id;
-      if (!id) continue;
-      let everyone = true;
-      for (const ps of peers) {
-        const upto = peerLastReadIds.get(ps);
-        const readIdx = upto ? messages.findIndex(x => x.id === upto) : -1;
-        if (readIdx < 0 || readIdx < i) { everyone = false; break; }
-      }
-      if (everyone) { best = id; bestIdx = i; break; }
-    }
-    return best;
-  }, [peerLastReadIds, messages, groupMax, participants]);
-
-  // RECEIVER-side burn arming: when the tab becomes visible (or new TTL msgs
-  // arrive while it's already visible), arm timers for any TTL msgs from the
-  // peer that don't already have one.
-  React.useEffect(() => {
-    if (typeof document === 'undefined') return;
-    const onVis = () => {
-      if (document.visibilityState !== 'visible') return;
-      for (const m of messages) {
-        const sideNum = coerceSlot(m.side);
-        if (m.expireSecAfterRead && sideNum !== mySlot && !burnTimersRef.current.has(m.id)) {
-          maybeArmReceiverBurn(m.id, m.side, m.expireSecAfterRead);
-        }
-      }
-    };
-    onVis();
-    document.addEventListener('visibilitychange', onVis);
-    return () => document.removeEventListener('visibilitychange', onVis);
-  }, [messages, mySlot, maybeArmReceiverBurn]);
+  }, [messages, maybeArmSenderBurn]);
 
   // Drop all live burn timers on unmount / room teardown.
   React.useEffect(() => () => {
@@ -3161,7 +3117,8 @@ function App() {
         messages={messages}
         sessionHash={activeHash}
         sharePhrase={phrase || ''}
-        peerLastReadId={peerLastReadIdAggregate}
+        links={links}
+        onRecover={recoverChat}
         safetyFingerprint={safetyFingerprint}
         persistEnabled={persistEnabled && persistedRoomIdRef.current === roomIdRef.current}
         onSend={sendMessage} onRetry={retryMessage}

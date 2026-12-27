@@ -2152,7 +2152,7 @@ function useNow(enabled = true) {
 function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
                        expiresAt, totalSeconds,
                        partnerOnline, partnerClaimed, partnerTyping, paired,
-                       messages, sessionHash, sharePhrase, peerLastReadId,
+                       messages, sessionHash, sharePhrase, links = {}, onRecover,
                        safetyFingerprint,
                        onSend, onRetry, canAttach, isDirect, onEnablePush, onDelete, onMarkRead, onReact, onBack, banner,
                        blobError = null,
@@ -2342,23 +2342,35 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
     return () => vv.removeEventListener('resize', onResize);
   }, []);
 
-  // mark messages as read when they appear and tab is focused. Dedupe by
-  // remembering the last id we already acked — at high traffic the previous
-  // effect would re-fire on every state update and flood the relay with
-  // duplicate PUT {type:'read'} for the same msg id.
-  const lastMarkedReadRef = React.useRef(null);
+  // A receipt requires a decrypted bubble in the visible part of the chat.
+  // A later bubble never implies that an earlier one was read.
   React.useEffect(() => {
-    if (!onMarkRead || messages.length === 0) return;
-    const latestFromPeer = [...messages].reverse().find(m => {
-      const sideNum = slotUtil.coerceSlot(m.side);
-      return !m.undecryptable && sideNum !== null && sideNum !== perspective;
-    });
-    if (!latestFromPeer) return;
-    if (document.visibilityState !== 'visible') return;
-    if (lastMarkedReadRef.current === latestFromPeer.id) return;
-    lastMarkedReadRef.current = latestFromPeer.id;
-    onMarkRead(latestFromPeer.id);
-  }, [messages, perspective, onMarkRead]);
+    const root = scrollRef.current;
+    if (!root || !onMarkRead) return;
+    const byId = new Map(messages.map(m => [m.id, m]));
+    const visible = new Set();
+    const mark = () => {
+      if (document.visibilityState !== 'visible') return;
+      for (const id of visible) {
+        const msg = byId.get(id);
+        if (msg) onMarkRead(msg);
+      }
+    };
+    const observer = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        const id = entry.target.dataset.incoming;
+        if (entry.isIntersecting && entry.intersectionRect.height > 0) visible.add(id);
+        else visible.delete(id);
+      }
+      mark();
+    }, {root});
+    root.querySelectorAll('[data-incoming]').forEach(node => observer.observe(node));
+    document.addEventListener('visibilitychange', mark);
+    return () => {
+      observer.disconnect();
+      document.removeEventListener('visibilitychange', mark);
+    };
+  }, [messages, onMarkRead]);
 
   const openMenu = (msg) => {
     setMenuMsg(msg);
@@ -2431,6 +2443,15 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
   // For groups we show a row of peer letters / numbers in the header instead.
   const isGroup = groupMax > 2;
   const partnerSlotNum = perspective === 0 ? 1 : 0;
+  const live = connStatus === 'live';
+  const link = links[partnerSlotNum];
+  const ready = live && partnerOnline && link === 'ready';
+  const recovering = Object.values(links).includes('recovering');
+  const linkLabel = !live ? (connStatus === 'lost' ? t('chat.lost') : t('chat.restoring'))
+    : !partnerOnline ? (partnerClaimed ? t('chat.offline') : t('chat.waiting'))
+    : ready ? (partnerTyping ? t('chat.typing') : t('chat.secure'))
+    : link === 'legacy' ? t('chat.legacy')
+    : link === 'recovering' ? t('chat.restoring') : t('chat.connecting');
   const partnerLetter = isGroup
     ? null
     : slotUtil.slotLabel(partnerSlotNum, groupMax);
@@ -2666,8 +2687,8 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
                 const ppl = Array.isArray(participants) ? participants : [];
                 const visible = ppl.slice(0, 4);
                 const overflow = Math.max(0, ppl.length - visible.length);
-                const onlineCount = ppl.filter(x => x.online).length;
-                const typingPeer = ppl.find(x => x.typing);
+                const onlineCount = ppl.filter(x => live && x.online && links[x.slot] === 'ready').length;
+                const typingPeer = ppl.find(x => live && x.typing && links[x.slot] === 'ready');
                 return (
                   <>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
@@ -2685,7 +2706,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
                             width: 9, height: 9, borderRadius: '50%',
                             background: '#06050c',
                             display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                            <StatusDot online={pp.online} size={6} />
+                            <StatusDot online={live && pp.online && links[pp.slot] === 'ready'} size={6} />
                           </div>
                         </div>
                       ))}
@@ -2709,7 +2730,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
                         overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {typingPeer
                           ? `${typingPeer.friendly || typingPeer.label} ${t('chat.typing')}…`
-                          : `online ${onlineCount} / ${ppl.length}`}
+                          : t('chat.ready_count') + ' ' + onlineCount + ' / ' + ppl.length}
                       </div>
                     </div>
                   </>
@@ -2729,7 +2750,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
                     width: 12, height: 12, borderRadius: '50%',
                     background: '#06050c',
                     display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                    <StatusDot online={partnerOnline} size={8} />
+                    <StatusDot online={ready} size={8} />
                   </div>
                 </div>
 
@@ -2739,15 +2760,20 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
                     title={partnerFriendly ? (partnerFriendly + ' · ' + partnerLetter) : ('anonymous · ' + partnerLetter)}>
                     {partnerFriendly || ('anonymous · ' + partnerLetter)}
                   </div>
-                  <div style={{ fontSize: 11, color: partnerOnline ? '#3dff9a' : 'rgba(255,255,255,0.5)',
-                    lineHeight: 1.2, marginTop: 2, letterSpacing: 0.2 }}>
-                    {partnerOnline ? (partnerTyping ? `${t('chat.online')} · ${t('chat.typing')}` : t('chat.online')) : t('chat.offline')}
+                  <div className="link-state" role="status" data-state={ready ? 'ready' : !live ? connStatus : link || 'waiting'}>
+                    {linkLabel}
                   </div>
                 </div>
               </>
             )}
 
             <div className="chat-tools" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              {!isDirect && <button className="restore-link" onClick={onRecover}
+                aria-label={t('chat.restore')} title={t('chat.restore')}>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6"/>
+                </svg>
+              </button>}
               {/* Call button — visible when at least one peer is in the room.
                   Dimmed (not disabled) when peer appears offline: online state
                   comes from server-side SSE which can be stale for ~30s. Better
@@ -2875,28 +2901,11 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
           </div>
         </div>
 
-        {connStatus !== 'live' && (
-          <div style={{ padding: '4px 16px 0' }}>
-            <div style={{
-              borderRadius: 12,
-              padding: '7px 12px',
-              display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10,
-              fontSize: 11, letterSpacing: 0.2, color: '#fff',
-              background: connStatus === 'lost' ? 'rgba(210, 70, 70, 0.65)' : 'rgba(210, 140, 60, 0.55)',
-              boxShadow: 'inset 0 0 0 0.5px rgba(255,255,255,0.18)',
-            }}>
-              <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', textAlign: 'left' }}>{connStatus === 'lost'
-                ? t('chat.conn_lost')
-                : t('chat.conn_unstable')}
-              </span>
-              {connStatus === 'lost' && (
-                <button onClick={() => window.location.reload()} style={{
-                  flexShrink: 0, padding: '3px 10px', border: 'none', cursor: 'pointer',
-                  borderRadius: 8, background: 'rgba(255,255,255,0.2)',
-                  color: '#fff', fontSize: 11, fontWeight: 600, fontFamily: 'inherit',
-                }}>{t('chat.reload')}</button>
-              )}
-            </div>
+        {(!live || recovering) && (
+          <div className="reconnect-bar" role="status">
+            <span>{!live ? (connStatus === 'lost' ? t('chat.conn_lost') : t('chat.conn_unstable'))
+              : t('chat.recover_keys')}</span>
+            {!isDirect && <button onClick={onRecover}>{t('chat.restore')}</button>}
           </div>
         )}
 
@@ -3099,6 +3108,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
             nodes.push((
             <div key={m.id || i}
               className="nee2p-cluster-row"
+              data-incoming={!mine && !m.undecryptable ? m.id : undefined}
               style={{
                 display: 'flex', justifyContent: mine ? 'flex-end' : 'flex-start',
                 marginTop: tightTop,
@@ -3211,7 +3221,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
                     by default, revealed on desktop :hover (touch users see
                     them when they long-press menu pops, where the cluster
                     footer of the LAST bubble already gives them the time). */}
-                <div className={isLastInCluster || (m.delivery && m.delivery !== 'stored') ? '' : 'nee2p-inner-time'} style={{
+                <div className={isLastInCluster || m.delivery ? '' : 'nee2p-inner-time'} style={{
                   fontSize: 10,
                   color: mine
                     ? (p.text === '#ffffff' ? 'rgba(255,255,255,0.8)' : 'rgba(10,10,16,0.55)')
@@ -3228,11 +3238,11 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
                   )}
                   {mine && m.delivery === 'queued' && <span role="status"> · {t('chat.queued')}</span>}
                   {mine && m.delivery === 'sending' && <span role="status"> · {t('chat.sending')}</span>}
-                  {mine && isLastInCluster && m.delivery === 'stored' && (() => {
-                    const seen = peerLastReadId && messages.findIndex(x => x.id === peerLastReadId) >= messages.indexOf(m);
-                    const label = seen ? t('chat.read_status') : t('chat.accepted');
-                    return <span title={label} aria-label={label} style={{marginLeft: 5, color: seen ? '#acffe4' : 'inherit'}}>
-                      {seen ? '✓✓' : '✓'}
+                  {mine && m.delivery === 'stored' && (() => {
+                    const label = m.seen ? t('chat.read_status') : m.delivered ? t('chat.delivered') : t('chat.accepted');
+                    return <span title={label} aria-label={label} className="message-receipt"
+                      data-status={m.seen ? 'read' : m.delivered ? 'delivered' : 'accepted'}>
+                      {m.delivered ? '✓✓' : '✓'}
                     </span>;
                   })()}
                 </div>

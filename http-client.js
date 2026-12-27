@@ -7,7 +7,7 @@
 // Protocol:
 //   PUT   {basePath}r/claim  {room, passwordHash, ttlMs?}
 //   PUT   {basePath}r/send   {token, type, ...payload}
-//   GET   {basePath}r/stream?v=1  (bearer token in the Authorization header)
+//   GET   {basePath}r/stream?v=2  (bearer token in the Authorization header)
 (function (g) {
   function createClient({ room, handlers = {} }) {
     const basePath = location.pathname.replace(/[^/]*$/, '');
@@ -16,6 +16,8 @@
     let token = null;
     let stopped = false;
     let claimSent = false;
+    let resume = null; // open tab only, discarded on leave
+
 
     function handlerName(type) {
       return 'on' + type.split('-').map(p => p ? p[0].toUpperCase() + p.slice(1) : '').join('');
@@ -106,21 +108,23 @@
     function flushBatch() {
       batchTimer = null;
       if (stopped || batchInFlight || pendingItems.length === 0) return;
-      const items = pendingItems.splice(0);
+      // Keep bursts (including replay receipts) below the HTTP body cap.
+      const items = pendingItems.splice(0, 8);
       batchInFlight = true;
       const body = items.length === 1
         ? { token, ...items[0] }
         : { token, items };
       const messages = items.filter(item => item.type === 'msg');
-      // Only retry messages with stable IDs. Replaying a whole batch would
-      // also repeat toggles, read receipts and handshake side effects.
+      const receipts = items.filter(item => item.type === 'receipt');
+      // Only retry messages with stable IDs and idempotent receipts.
+      // Replaying a whole batch would repeat toggles and handshake effects.
       async function deliver() {
         let out = await post('send', body);
-        if (stopped || !messages.length) return;
+        if (stopped || (!messages.length && !receipts.length)) return;
         if (!out?.ok && (!out?.status || [502, 503, 504].includes(out.status))) {
           await sleep(500);
           if (stopped) return;
-          const retry = messages.filter(m => !cancelled.has(m.id));
+          const retry = messages.filter(m => !cancelled.has(m.id)).concat(receipts);
           if (!retry.length) return;
           out = await post('send', { token, items: retry });
         }
@@ -161,7 +165,7 @@
       if (obj.type === 'claim') {
         if (claimSent) return;
         claimSent = true;
-        const payload = { room, passwordHash: obj.passwordHash };
+        const payload = { room, passwordHash: obj.passwordHash, recovery:true };
         if (obj.ttlMs)     payload.ttlMs     = obj.ttlMs;
         // groupMax MUST ride along: the server defaults missing groupMax to 2,
         // so dropping it here silently turned every "4/6/8-slot" creation into
@@ -177,6 +181,7 @@
           return;
         }
         token = out.sessionToken;
+        if (out.recovery) resume = { ...payload, resume:true, createdAt:out.createdAt };
         dispatch({
           type: 'room-state', exists: true,
           createdAt: out.createdAt, expiresAt: out.expiresAt, ttlMs: out.ttlMs,
@@ -193,7 +198,7 @@
         // IMPORTANT ordering: deliver peer-pubkey BEFORE the history batch so
         // the app already has the session key when it starts decrypting. The
         // app awaits the peer-pubkey handler before processing onMsgBatch.
-        if (out.peerPubKey || out.peerKemPubKey) {
+        if (!out.peers?.length && (out.peerPubKey || out.peerKemPubKey)) {
           dispatch({
             type: 'peer-pubkey',
             peer: out.slot === 'A' ? 'B' : 'A',
@@ -220,6 +225,17 @@
     // Fetch the SSE stream with a bearer header. Native EventSource would
     // require a session token in a URL that proxies may record.
     let activeStream = null;
+    let immediate = false;
+    function reconnect() {
+      if (stopped || !token) return;
+      clearTimeout(reconnectTimer);
+      if (activeStream) {
+        immediate = true;
+        activeStream.abort();
+      } else {
+        streamLoop();
+      }
+    }
     let reconnectTimer = null;
     let lastConnStatus = null;
     let lostTimer = null;
@@ -229,7 +245,7 @@
       try { handlers.onConnectionStatus && handlers.onConnectionStatus(state); } catch {}
     }
     async function streamLoop() {
-      if (stopped || !token) return;
+      if (stopped || !token || activeStream) return;
       const ctrl = new AbortController();
       activeStream = ctrl;
       let watchdog;
@@ -241,12 +257,27 @@
       }
       armWatchdog();
       try {
-        const response = await fetch(origin + basePath + 'r/stream?v=1', {
+        const response = await fetch(origin + basePath + (resume ? 'r/stream?v=2' : 'r/stream?v=1'), {
           signal: ctrl.signal, credentials: 'same-origin', cache: 'no-store',
           headers: { Accept: 'text/event-stream', Authorization: 'Bearer ' + token },
         });
         if (stopped) return;
         if (response.status === 401) {
+          if (resume) {
+            const renewed = await post('claim', resume);
+            if (stopped) return;
+            if (renewed.ok && renewed.sessionToken) {
+              token = renewed.sessionToken;
+              immediate = true;
+              return;
+            }
+            if (renewed.reason === 'session-replaced') {
+              dispatch({type:'session-replaced'});
+              close();
+              return;
+            }
+            if (renewed.reason !== 'resume-unavailable') return;
+          }
           dispatch({ type: 'room-expired' });
           close();
           return;
@@ -254,9 +285,14 @@
         if (!response.ok || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
           throw new Error('stream-unavailable');
         }
-        clearTimeout(lostTimer);
-        lostTimer = null;
-        emitConnStatus('live');
+        let synced = false;
+        function markSynced() {
+          synced = true;
+          clearTimeout(lostTimer);
+          lostTimer = null;
+          emitConnStatus('live');
+        }
+        if (!resume) markSynced();
         // Our relay emits exactly one data line per JSON event. Preserve
         // partial lines and split UTF-8 sequences across arbitrary chunks.
         const reader = response.body.getReader();
@@ -265,12 +301,16 @@
         while (!stopped) {
           const {value, done} = await reader.read();
           if (done || stopped) break;
-          armWatchdog();
+          if (synced) armWatchdog();
           const lines = (rest + decoder.decode(value, {stream:true})).split('\n');
           rest = lines.pop();
           for (const line of lines) {
             if (!line.startsWith('data:')) continue;
-            try { dispatch(JSON.parse(line.slice(5))); } catch {}
+            try {
+              const event = JSON.parse(line.slice(5));
+              if (event.type === 'synced') markSynced();
+              else dispatch(event);
+            } catch {}
           }
         }
       } catch {
@@ -284,7 +324,8 @@
             emitConnStatus('reconnecting');
             lostTimer = setTimeout(() => emitConnStatus('lost'), 5000);
           }
-          reconnectTimer = setTimeout(streamLoop, 1500);
+          reconnectTimer = setTimeout(streamLoop, immediate ? 0 : 1500);
+          immediate = false;
         }
       }
     }
@@ -294,6 +335,13 @@
     function close() {
       if (stopped) return;
       stopped = true;
+      resume = null;
+      window.removeEventListener('pagehide', unloadHandler);
+      window.removeEventListener('pageshow', wake);
+      window.removeEventListener('online', wake);
+      window.removeEventListener('offline', offline);
+      document.removeEventListener('visibilitychange', visibility);
+      navigator.connection?.removeEventListener?.('change', networkChange);
       clearTimeout(batchTimer);
       clearTimeout(lostTimer);
       pendingItems.length = queue.length = 0;
@@ -319,10 +367,33 @@
       handlers.onClose && handlers.onClose();
     }
 
-    // best-effort: tell the server we're gone when the tab unloads
-    const unloadHandler = () => { try { close(); } catch {} };
+    // Restore the stream in-place on wake. A BFCache navigation suspends
+    // the tab rather than leaving the room.
+    let hiddenAt = 0;
+    const unloadHandler = event => { if (!event.persisted) close(); };
+    const wake = event => {
+      if (event.type !== 'pageshow' || event.persisted) reconnect();
+    };
+    const offline = () => {
+      emitConnStatus('reconnecting');
+      activeStream?.abort();
+    };
+    const visibility = () => {
+      if (document.hidden) hiddenAt = Date.now();
+      else if (hiddenAt && Date.now() - hiddenAt > 2000) reconnect();
+    };
+    let network = navigator.connection?.type;
+    function networkChange() {
+      if (network === navigator.connection?.type) return;
+      network = navigator.connection?.type;
+      reconnect();
+    }
     window.addEventListener('pagehide', unloadHandler);
-    window.addEventListener('beforeunload', unloadHandler);
+    window.addEventListener('pageshow', wake);
+    window.addEventListener('online', wake);
+    window.addEventListener('offline', offline);
+    document.addEventListener('visibilitychange', visibility);
+    navigator.connection?.addEventListener?.('change', networkChange);
 
     // HTTP has no "connect" handshake — but the caller (nee2p-app.jsx) waits for
     // onOpen before sending the initial `claim`. Defer to a macrotask (not a
@@ -383,11 +454,7 @@
 
     return {
       send,
-      close: () => {
-        window.removeEventListener('pagehide', unloadHandler);
-        window.removeEventListener('beforeunload', unloadHandler);
-        close();
-      },
+      close, reconnect,
       isOpen: () => !!token && !stopped,
       enablePush: () => !stopped && token && g.Nee2PPush?.enable(token, basePath),
       uploadBlob,

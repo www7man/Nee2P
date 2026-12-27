@@ -223,7 +223,7 @@ async function chat() {
   check('04e. Передача файла и проверка байтов',protectedBytes && fs.readFileSync(path).equals(content),{protectedBytes});
   b2.once('dialog', d => d.accept());
   await b2.locator('.chat-toolbar button[aria-label="Назад"]').click();
-  await a2.getByText('offline',{exact:true}).waitFor();
+  await a2.getByText('Не в сети',{exact:true}).waitFor();
   await send(a2, 'after-explicit-exit');
   await a2.getByText(/Ждёт подключения/).first().waitFor();
   await join(b2,phrase,2);
@@ -324,6 +324,121 @@ async function additional() {
   await q.reload({waitUntil:'domcontentloaded'});
   check('12. Офлайн-запуск после первой установки', await arrived(q, 'FastNote'), missing);
   await close(q);
+}
+
+// Cut the response after the relay has written the message but before
+// the browser parser sees it. A fresh GET must recover this exact gap.
+async function recovery() {
+  const [a,b] = await Promise.all([open(),open()]);
+  const phrase = randomUUID();
+  let attempts = 0, resumed = 0;
+  const ready = p => p.locator('.link-state[data-state="ready"]').waitFor({timeout:12000});
+  const receipt = (text, state) => a.locator('.nee2p-cluster-row').filter({hasText:text})
+    .locator('.message-receipt[data-status="' + state + '"]');
+  await a.route('**/r/send', route => {
+    const data = route.request().postDataJSON();
+    if ((data.items || [data]).some(item => item.type === 'kem-ct') && ++attempts === 1) {
+      return route.fulfill({status:503, json:{ok:false}});
+    }
+    return route.continue();
+  });
+  b.on('request', req => {
+    if (req.url().endsWith('/r/claim') && req.postDataJSON()?.resume) resumed++;
+  });
+  await b.evaluate(() => {
+    const original = window.fetch;
+    window.streams = window.drops = 0;
+    window.fetch = async (...args) => {
+      const response = await original(...args);
+      if (!String(args[0]).includes('/r/stream') || !response.ok) return response;
+      window.streams++;
+      const reader = response.body.getReader();
+      return new Response(new ReadableStream({
+        async pull(ctrl) {
+          const {value, done} = await reader.read();
+          if (done) return ctrl.close();
+          if (window.cutNext && new TextDecoder().decode(value).includes('"type":"msg"')) {
+            window.cutNext = false;
+            window.drops++;
+            ctrl.error(new Error('simulated loss'));
+            await reader.cancel().catch(() => {});
+            return;
+          }
+          ctrl.enqueue(value);
+        },
+        cancel() { return reader.cancel(); }
+      }), {headers:response.headers});
+    };
+  });
+  await create(a, phrase);
+  await join(b, phrase, 2);
+  const before = await a.locator('.link-state').getAttribute('data-state');
+  await send(a, 'queued-from-a');
+  await send(b, 'queued-from-b');
+  await Promise.all([ready(a),ready(b)]);
+  check('06a. Потеря первого запроса обмена ключами', before !== 'ready' && attempts >= 2 &&
+    await arrived(a,'queued-from-b') && await arrived(b,'queued-from-a'), {before, attempts});
+
+  await b.evaluate(() => {window.cutNext = true;});
+  await send(a, 'stream-gap');
+  await b.waitForFunction(() => window.drops === 1 && window.streams >= 2);
+  await Promise.all([ready(a),ready(b)]);
+  const recovered = await arrived(b,'stream-gap');
+  await send(b, 'back-after-gap');
+  check('06b. Пропущенное сообщение после обрыва', recovered && await arrived(a,'back-after-gap'), {recovered});
+
+  // Keep the tab hidden while receiving. The receipt must advance only
+  // after the message is visible and never cover another message's ID.
+  await b.evaluate(() => Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'}));
+  await send(a, 'still-hidden');
+  await receipt('still-hidden','delivered').waitFor();
+  await b.evaluate(() => {
+    delete document.visibilityState;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await receipt('still-hidden','read').waitFor();
+  check('06c. Доставка и прочтение разделены', await visible(b,'still-hidden'), {});
+
+  // Emulate an expired HTTP session while the room, tab and keys survive.
+  // End just this local token while its replacement stream is opening.
+  const input = b.locator('.composer-input');
+  await input.fill('draft-after-wake');
+  await b.route('**/r/stream*', async route => {
+    const token = route.request().headers().authorization.slice(7);
+    await b.request.put(base + 'r/send', {data:{token,type:'leave'}});
+    return route.continue();
+  }, {times:1});
+  await b.locator('.restore-link').click();
+  await b.waitForFunction(() => window.streams >= 3);
+  await Promise.all([ready(a),ready(b)]);
+  const kept = await input.inputValue() === 'draft-after-wake';
+  await input.press('Enter');
+  check('06d. Ручное восстановление после истечения токена', kept && resumed === 1 &&
+    await arrived(a,'draft-after-wake'), {kept,resumed});
+
+  for (let i = 0; i < 2; i++) {
+    const count = await b.evaluate(() => window.streams);
+    await b.evaluate(() => window.dispatchEvent(new Event('online')));
+    await b.waitForFunction(n => window.streams > n, count);
+    await Promise.all([ready(a),ready(b)]);
+  }
+  await send(a,'after-wakes');
+  const ok = await arrived(b,'after-wakes');
+  const copies = await b.getByText('stream-gap',{exact:true}).count();
+  check('06e. Повторные подключения без дублей', ok && copies === 1,{copies});
+  await a.getByRole('button',{name:'Авто-удаление',exact:true}).click();
+  await click(a,'10с');
+  await send(a,'burn-once');
+  await receipt('burn-once','read').waitFor();
+  await b.getByText('burn-once',{exact:true}).waitFor({state:'detached',timeout:15000});
+  const streams = await b.evaluate(() => window.streams);
+  await b.locator('.restore-link').click();
+  await b.waitForFunction(n => window.streams > n,streams);
+  await Promise.all([ready(a),ready(b)]);
+  await send(b,'after-burn');
+  check('06f. Удалённый текст не возвращается', await arrived(a,'after-burn') &&
+    !await visible(a,'burn-once') && !await visible(b,'burn-once'), {});
+  await close(a,b);
 }
 
 async function groups() {
@@ -472,6 +587,7 @@ async function main() {
     await start();
     await close(await open({slowDictionary:true}));
     await chat();
+    await recovery();
     await notes();
     await groups();
     await saved();
