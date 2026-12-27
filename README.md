@@ -1,6 +1,6 @@
 # Nee2P — Post-Quantum Anonymous Messenger
 
-> No accounts. No database. No plaintext on the server. Ever.
+> Account-free browser chat with client-side message encryption and an in-memory relay.
 > 2–8 people · X25519 + ML-KEM-768 · RAM-only relay · self-hostable in one Node process.
 
 [![Release](https://img.shields.io/github/v/release/www7man/Nee2P?color=7c5cff&label=release)](https://github.com/www7man/Nee2P/releases/latest)
@@ -11,7 +11,7 @@
 [![Live demo](https://img.shields.io/badge/demo-Nee2P.com-7c5cff)](https://Nee2P.com)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
-**🌐 Try it now: [Nee2P.com](https://Nee2P.com)** — a fresh RAM-only instance. No telemetry, no accounts. Server source = this repo.
+**🌐 Try it now: [Nee2P.com](https://Nee2P.com)**
 
 ### Self-host in 60 seconds
 
@@ -33,7 +33,7 @@ Full guide: [DEPLOY.md](DEPLOY.md) — covers Linux VPS + nginx + systemd, macOS
 ![Nee2P demo](docs/demo.gif)
 -->
 
-Sessions are identified by a secret phrase. Share the phrase out-of-band; the server only routes encrypted blobs it cannot read.
+Sessions are identified by a secret phrase. Use a random phrase and share it over a separate trusted channel. See the [security model](#security-model).
 
 ---
 
@@ -41,9 +41,9 @@ Sessions are identified by a secret phrase. Share the phrase out-of-band; the se
 
 - **2–8 participants** per session, configurable at creation time
 - **Post-quantum crypto** — X25519 + ML-KEM-768 (FIPS 203) hybrid key exchange
-- **Argon2id** KDF (t=3, m=64 MiB, p=1) — phrase never leaves the browser
+- **Argon2id** KDF (t=3, m=64 MiB, p=1) for the chat base key. Relay sees the room identifier
 - **AES-256-GCM** with a fresh 12-byte random IV per message
-- **Safety Fingerprint** — SHA-256 of all public keys → 12 BIP-39 words; compare out-of-band to detect MITM
+- **Safety Fingerprint** — compare 12 words or scan a QR for each pair in a separate trusted channel
 - **Relay chat** — HTTP requests and an SSE stream. The server also accepts legacy WebSocket clients
 - **WebRTC voice calls** — peer-to-peer, encrypted, no relay touches audio
 - **PWA** — installable, works offline for cached assets, Web Push notifications
@@ -90,8 +90,8 @@ messages unavailable. Direct has no relay history.
 ## Crypto stack
 
 ```
-phrase
-  └─ Argon2id(t=3, m=65536, p=1, salt=room-id) → ikm
+room identifier in Relay mode
+  └─ Argon2id(t=3, m=65536, p=1, salt=hush.v3.argon2id:<room-id>) → ikm
        └─ HKDF-SHA-256 → base_key
 
 per-session ECDH:
@@ -99,8 +99,8 @@ per-session ECDH:
   ML-KEM-768      ──┴─ HKDF-SHA-256(X25519_shared || mlkem_shared || base_key) → session_key
 
 messages:
-  AES-256-GCM(session_key, iv=crypto.getRandomValues(12 bytes))
-  server receives: { iv: <base64>, ct: <base64> }  — no plaintext, ever
+  AES-256-GCM(sender_key, iv=crypto.getRandomValues(12 bytes))
+  relay receives ciphertext, IV and routing metadata
 ```
 
 Group sessions use a sender-keys protocol: each participant derives a pairwise HKDF key with every other member and distributes their sender key encrypted to each pair.
@@ -130,7 +130,7 @@ See [.env.example](.env.example) for the full reference.
 | `PORT`        | `8787`       | Port the relay listens on                     |
 | `HOST`        | `0.0.0.0`    | Set `127.0.0.1` for local-only use |
 | `ADMIN_KEY`   | unset        | Admin API disabled by default |
-| `ADMIN_KEY_AUTOGEN` | unset   | `1` generates a temporary admin key at startup |
+| `ADMIN_ROOM_DETAILS` | unset | Set to `1` to include room details in authenticated stats |
 
 The relay reads Web Push VAPID keys from `~/.nee2p-vapid.json` and generates them if missing. Notifications are optional.
 
@@ -168,6 +168,7 @@ The relay buffers encrypted messages and files in RAM, subject to room lifetime 
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET`  | `/ws?room=<hex32>` | WebSocket upgrade for legacy clients |
+| `PUT`  | `/r/slot-salts` | Request random salts for the login credentials |
 | `PUT`  | `/r/claim` | Claim a slot in a room |
 | `PUT`  | `/r/send`  | Send an encrypted message |
 | `GET`  | `/r/poll`  | Long-poll for new messages |
@@ -203,7 +204,11 @@ tools/              — Dev utilities (icon generator, wire-format smoke test)
 
 ## Security model
 
-**Relay.** The client sends a room identifier (MD5 of the normalized phrase), slot credentials in hashed form, public keys and encrypted payloads. The relay can observe IP addresses, message timing, sizes and attachment types. A short phrase can be guessed from its identifier. Use a generated phrase and compare safety fingerprints over a separate trusted channel. A compromised host could serve a modified client.
+**Relay.** The client sends a room identifier (MD5 of the normalized phrase), slot credentials in hashed form, public keys and encrypted payloads. The relay can observe IP addresses, message timing, receipt events and ciphertext lengths. The current client encrypts filenames, types, durations and declared sizes with the message. A short phrase can be guessed from its identifier. Use a generated phrase and compare safety fingerprints over a separate trusted channel. A compromised host could serve a modified client.
+
+**Personal password.** The current Relay client derives a separate Argon2id credential per slot with a 16-byte random salt and room context (19 MiB, two passes, one lane). The relay receives password-equivalent credentials. Always use TLS. Upgrade both participants before starting a new room. Legacy rooms use the previous login format and cannot mix with the new format.
+
+**Privacy.** Open the padlock on the home screen or Session security in a chat. Configure a local PIN, idle timeout, window cover, read receipts and typing. With receipts off, new disappearing messages start counting down at delivery. Clearing local data removes saved logins and preferences. The PIN only locks the interface. See [release verification and independent review](REVIEW.md) for scope and limitations.
 
 **Keys and history.** This client requires X25519 and ML-KEM-768 before claiming a slot. Each participant wraps a fresh sender key for the current participants. A new join or a fresh key exchange can make earlier messages and files unavailable. Text queued before pairing lives in the open tab only. Remembering a room stores encrypted login data in the browser. Anyone with access to this profile may be able to reopen it.
 

@@ -140,7 +140,33 @@ async function getBlob(token, blobId) {
     path: '/r/blob/' + blobId + '?token=' + token });
 }
 
+async function slotSalts() {
+  const assert = require('node:assert/strict');
+  const room = crypto.randomBytes(16).toString('hex');
+  const salts = async () => (await postJSON('/r/slot-salts',{room})).json.salts;
+  const first = await salts();
+  assert.equal(first.length,1);
+  const hashes = () => Array.from({length:8},()=>crypto.randomBytes(32).toString('hex'));
+  const a = hashes(), b = hashes();
+  const claim = async list => (await postJSON('/r/claim',{room,login:{salt:first[0],hashes:list}})).json;
+  const creator = await claim(a.slice(0,1));
+  assert.ok(creator.ok);
+  const existing = await salts();
+  assert.equal(new Set(existing).size,8);
+  assert.equal(existing[0],first[0]);
+  assert.ok(existing.every(s=>/^[0-9a-f]{32}$/.test(s)));
+  const other = await claim(b);
+  assert.ok(other.ok && other.slot !== creator.slot);
+  assert.deepEqual(await salts(),existing);
+  assert.equal((await claim(a)).slot,creator.slot);
+  assert.equal((await claim(b)).slot,other.slot);
+  const old = (await postJSON('/r/claim',{room,passwordHash:a[0]})).json;
+  assert.ok(!old.ok && old.reason==='login-version');
+  console.log('  distinct login salts, recovery and version isolation OK');
+}
+
 async function main() {
+  await slotSalts();
   const room = crypto.randomBytes(16).toString('hex');  // 32 hex chars
   console.log('room =', room);
 

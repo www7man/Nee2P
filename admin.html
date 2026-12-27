@@ -207,8 +207,8 @@
   <h1>Nee2P <span>Admin</span></h1>
   <div class="keybar">
     <label>API Key</label>
-    <input id="apiKey" type="password" placeholder="nee2p-admin-local" autocomplete="off">
-    <button class="btn" onclick="saveKey()">Сохранить</button>
+    <input id="apiKey" type="password" placeholder="ADMIN_KEY" autocomplete="off">
+    <button class="btn" onclick="saveKey()">Войти</button>
   </div>
   <div class="refreshbar">
     <span class="countdown" id="countdown"></span>
@@ -326,9 +326,10 @@ function adminBase() {
 
 // ── Key ──────────────────────────────────────────────────
 const keyInput = document.getElementById('apiKey');
-keyInput.value = localStorage.getItem('nee2p_admin_key') || 'nee2p-admin-local';
-function getKey() { return keyInput.value.trim() || 'nee2p-admin-local'; }
-function saveKey() { localStorage.setItem('nee2p_admin_key', keyInput.value.trim()); fetchStats(); }
+try { localStorage.removeItem('nee2p_admin_key'); } catch {}
+keyInput.value = '';
+function getKey() { return keyInput.value.trim(); }
+function saveKey() { fetchStats(); }
 
 // ── Tab switching ────────────────────────────────────────
 function switchTab(tab) {
@@ -496,7 +497,7 @@ function renderTable(rooms) {
     if (icon) icon.textContent = col === sortCol ? (sortAsc ? '↑' : '↓') : '↕';
   });
   if (!rooms.length) {
-    notice.className = 'notice'; notice.textContent = 'Нет активных комнат'; notice.style.display = '';
+    notice.className = 'notice'; notice.textContent = statsHistory.at(-1)?.roomCount ? 'Детали комнат скрыты' : 'Нет активных комнат'; notice.style.display = '';
     tableWrap.style.display = 'none'; return;
   }
   notice.style.display = 'none'; tableWrap.style.display = '';

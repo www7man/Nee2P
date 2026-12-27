@@ -64,7 +64,7 @@ The fastest path on any Linux VM.
 git clone https://github.com/www7man/Nee2P
 cd Nee2P
 cp .env.example .env
-# edit .env — at minimum, change ADMIN_KEY
+# leave ADMIN_KEY blank unless you need administration
 docker compose up -d --build
 # → http://127.0.0.1:8787
 ```
@@ -121,7 +121,7 @@ Restart=on-failure
 RestartSec=3s
 Environment=HOST=127.0.0.1
 Environment=PORT=8787
-Environment=ADMIN_KEY=change-me-to-a-long-random-string
+# Leave ADMIN_KEY unset to disable administration
 # Hardening
 NoNewPrivileges=true
 PrivateTmp=true
@@ -301,24 +301,14 @@ Add inside your domain block in `Caddyfile`:
 
 ```caddyfile
 chat.example.com {
-    # WebSocket — must come BEFORE the file_server
-    @ws path /ws
-    reverse_proxy @ws 127.0.0.1:8787
-
-    # HTTP relay endpoints (long-poll, SSE, blob)
-    @relay path /r/*
-    reverse_proxy @relay 127.0.0.1:8787 {
-        flush_interval -1                 # don't buffer SSE
+    # Dedicated chat host. Keep access logs off and use the relay's
+    # explicit public file list. Check system and error logs separately.
+    log {
+        output discard
     }
-
-    # Static files
-    root * /Users/you/Sites/nee2p
-    @html path *.html *.jsx
-    header @html Cache-Control "no-store"
-    @assets path *.js *.css *.svg *.png *.woff2
-    header @assets Cache-Control "public, max-age=86400"
-    try_files {path} {path}/ /index.html
-    file_server
+    reverse_proxy 127.0.0.1:8787 {
+        flush_interval -1
+    }
 }
 ```
 

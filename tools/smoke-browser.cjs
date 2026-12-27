@@ -213,7 +213,7 @@ async function chat() {
   a2.on('request', req => {
     if (req.method() === 'PUT' && req.url().includes('/r/blob')) {
       const buf = req.postDataBuffer();
-      protectedBytes = !!buf && buf.length === content.length + 16 && !buf.includes(content) && !req.url().includes('token=');
+      protectedBytes = !!buf && buf.length === content.length + 16 && !buf.includes(content) && !new URL(req.url()).search && req.headers()['content-type']==='application/octet-stream';
     }
   });
   await a2.locator('input[type=file]').setInputFiles({name, mimeType:'text/plain', buffer:content});
@@ -314,6 +314,14 @@ async function additional() {
   const q = await open({offline:true});
   await q.waitForFunction(() => !!navigator.serviceWorker.controller);
   await sleep(800);
+  await q.getByRole('button',{name:'Приватность',exact:true}).click();
+  const manifest = q.waitForEvent('download');
+  await click(q,'Скачать контрольные суммы');
+  const content = fs.readFileSync(await (await manifest).path(),'utf8');
+  const paths = [...fs.readFileSync(path.join(repo,'sw.js'),'utf8').matchAll(/^\s*'\.\/([^']+)',/gm)].map(m=>m[1]);
+  const expected = paths.sort().map(file=>require('node:crypto').createHash('sha256')
+    .update(fs.readFileSync(path.join(repo,file))).digest('hex')+'  '+file+'\n').join('');
+  check('11b. Контрольные суммы установленного клиента',content===expected && paths.length>25,{files:paths.length});
   const missing = [];
   q.on('requestfailed', r => missing.push(new URL(r.url()).pathname));
   await stopRelay();
@@ -472,6 +480,19 @@ async function keyFailure() {
   const warning = await arrived(a,await a.evaluate(()=>Nee2Pi18n.t('flow.crypto_required')));
   check('08d. Отказ при недоступности ML-KEM',warning && !claimed, {warning,claimed});
   await close(a);
+  const b = await open();
+  let sent = false;
+  b.on('request',r => { if (r.url().endsWith('/r/claim')) sent = true; });
+  await b.evaluate(() => { window.argon2 = undefined; });
+  await click(b,'Создать сессию');
+  await b.locator('input').fill(randomUUID());
+  await click(b,'Далее');
+  await click(b,'Далее');
+  await b.getByPlaceholder('придумай').fill('QA-user-1');
+  await click(b,'Создать сессию');
+  const notice = await arrived(b,await b.evaluate(()=>Nee2Pi18n.t('flow.argon_required')));
+  check('08d2. Нет входа без Argon2id',notice && !sent,{notice,sent});
+  await close(b);
 }
 
 async function saved() {
@@ -582,6 +603,109 @@ async function keyRequests() {
   } finally {socket.close()}
 }
 
+async function privacy() {
+  const a = await open(), b = await open(), phrase = randomUUID();
+  const settings = p => p.getByRole('button',{name:'Приватность',exact:true}).click();
+  const security = p => p.locator('button[aria-label="Безопасность сессии"]').click();
+  const dismiss = p => p.locator('button[aria-label="Закрыть"]').last().click();
+  const ready = p => p.locator('.link-state[data-state="ready"]').waitFor();
+  const pin = async (p, value) => {
+    await p.locator('[name=pin]').fill(value);
+    await click(p,'Разблокировать');
+  };
+  await a.bringToFront();
+  await a.setViewportSize({width:320,height:568});
+  await settings(a);
+  const panel = a.locator('.privacy-sheet');
+  const fits = await panel.evaluate(el=>el.scrollWidth<=el.clientWidth && el.offsetWidth<=innerWidth);
+  await a.locator('.privacy-row input').nth(0).uncheck();
+  await a.locator('.privacy-row input').nth(1).uncheck();
+  await click(a,'Установить PIN');
+  await a.locator('[name=pin]').fill('379184');
+  await a.locator('[name=repeat]').fill('379184');
+  await click(a,'Установить PIN');
+  await click(a,'Заблокировать сейчас');
+  await pin(a,'000000');
+  const wrong = await arrived(a,'Неверный PIN.');
+  await pin(a,'379184');
+  await panel.waitFor({state:'hidden'});
+  await a.evaluate(()=>{
+    const now = Date.now;
+    Date.now = () => now()+301000;
+    window.dispatchEvent(new Event('focus'));
+    Date.now = now;
+  });
+  await a.getByText('Nee2P заблокирован',{exact:true}).waitFor();
+  await pin(a,'379184');
+  await panel.waitFor({state:'hidden'});
+  check('08e. PIN, автоблокировка и настройки на 320 px',fits && wrong,{fits,wrong});
+  await a.setViewportSize({width:1280,height:900});
+  const claims = [];
+  let activity = 0, delivered = 0;
+  for (const p of [a,b]) p.on('request',req=>{
+    if (req.url().endsWith('/r/claim')) {
+      const data = req.postDataJSON();
+      claims.push(!req.postData().includes('QA-user-') && !data.passwordHash && data.login?.hashes.length);
+    }
+    if (p===a && req.url().endsWith('/r/send')) {
+      const data = req.postDataJSON();
+      for (const msg of data.items || [data]) {
+        if (msg.type==='typing' || (msg.type==='receipt' && msg.read)) activity++;
+        if (msg.type==='receipt' && !msg.read) delivered++;
+      }
+    }
+  });
+  await create(a,phrase,{remember:true});
+  await join(b,phrase,2);
+  await Promise.all([a,b].map(ready));
+  await send(b,'received-privately');
+  await a.getByText('received-privately',{exact:true}).waitFor();
+  await send(a,'private-response');
+  await b.getByText('private-response',{exact:true}).waitFor();
+  await sleep(500);
+  check('08f. Вход с солью и отключение статусов',claims[0]===1 && claims[1]===8 && !activity && delivered>0,{claims,activity,delivered});
+  await b.bringToFront();
+  await b.getByRole('button',{name:'Авто-удаление',exact:true}).click();
+  await click(b,'10с');
+  await send(b,'expire-without-read');
+  const ttlMessage = p => p.getByText('expire-without-read',{exact:true});
+  await ttlMessage(a).waitFor();
+  await b.locator('.nee2p-cluster-row').filter({hasText:'expire-without-read'})
+    .locator('[data-status=delivered]').waitFor();
+  await Promise.all([a,b].map(p=>ttlMessage(p).waitFor({state:'hidden'})));
+  check('08f2. Таймер работает без отправки прочтения',activity===0,{activity});
+  await security(b);
+  const bytes = await b.locator('.verify-fp img').screenshot();
+  await dismiss(b);
+  await a.bringToFront();
+  await security(a);
+  await a.locator('.verify-fp input').setInputFiles({name:'fp.png',mimeType:'image/png',buffer:bytes});
+  await a.locator('.verify-fp strong').waitFor();
+  await dismiss(a);
+  const c = await open();
+  await join(c,phrase,2);
+  await ready(c);
+  await a.locator('.key-warning').waitFor();
+  await security(a);
+  check('08g. QR и сброс сверки при смене ключа',!(await a.locator('.verify-fp strong').count()),{});
+  const before = claims.length;
+  await a.reload();
+  await a.getByText('Nee2P заблокирован',{exact:true}).waitFor();
+  const guarded = claims.length===before && !(await a.locator('[data-screen=chat]').count());
+  await pin(a,'379184');
+  await ready(a);
+  await a.waitForFunction(async () => (await Nee2PPersist.listRooms()).length === 1);
+  await a.reload();
+  await a.getByText('Nee2P заблокирован',{exact:true}).waitFor();
+  a.once('dialog',d=>d.accept());
+  await click(a,'Очистить данные Nee2P');
+  await a.getByText('FastNote',{exact:true}).waitFor();
+  const wiped = await a.evaluate(async () => !localStorage.getItem('nee2p_lock_v1') &&
+    !localStorage.getItem('nee2p_privacy_v1') && !await Nee2PPersist.isEnabled() && !(await Nee2PPersist.listRooms()).length);
+  check('08h. PIN до восстановления чата и очистка входа',guarded && wiped,{guarded,wiped});
+  await close(a,b,c);
+}
+
 async function main() {
   try {
     await start();
@@ -592,6 +716,7 @@ async function main() {
     await groups();
     await saved();
     await keyFailure();
+    await privacy();
     await additional();
     console.log('Пройдено ' + checks.filter(Boolean).length + ' из ' + checks.length);
     process.exitCode = checks.every(Boolean) ? 0 : 1;

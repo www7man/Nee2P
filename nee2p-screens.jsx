@@ -72,6 +72,7 @@ function WelcomeScreen({ palette, onCreate, onJoin, onInfo,
               <Logo size={11} palette={palette} />
             </div>
             <div className="home-options">
+              <window.NeePrivacy.Open icon/>
               <ModePill currentMode={connMode} onClick={() => setShowModeSheet(true)} />
               <LangToggle />
             </div>
@@ -2204,6 +2205,25 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
   // long-press menu: { msg } | null
   const [menuMsg, setMenuMsg] = React.useState(null);
   // safety-numbers modal
+  const privacy = window.NeePrivacy.usePrivacy();
+  const [checkedKeys, setCheckedKeys] = React.useState({});
+  const previousKeys = React.useRef(new Map());
+  const [changedKeys, setChangedKeys] = React.useState({});
+  React.useEffect(() => {
+    for (const fp of safetyFingerprint || []) {
+      const old = previousKeys.current.get(fp.slot);
+      if (old && old !== fp.hex) {
+        setCheckedKeys(prev => ({...prev,[fp.slot]:null}));
+        setChangedKeys(prev => ({...prev,[fp.slot]:true}));
+      }
+      previousKeys.current.set(fp.slot,fp.hex);
+    }
+  }, [safetyFingerprint]);
+  const verifyKey = (fp, match) => {
+    if (previousKeys.current.get(fp.slot) !== fp.hex) return;
+    setCheckedKeys(prev => ({...prev,[fp.slot]:match ? fp.hex : null}));
+    if (match) setChangedKeys(prev => ({...prev,[fp.slot]:false}));
+  };
   const [safetyOpen, setSafetyOpen] = React.useState(false);
   // one-time fingerprint nudge — shown once per session when keys are ready
   const [fpNudge, setFpNudge] = React.useState(false);
@@ -2346,11 +2366,11 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
   // A later bubble never implies that an earlier one was read.
   React.useEffect(() => {
     const root = scrollRef.current;
-    if (!root || !onMarkRead) return;
+    if (!root || !onMarkRead || privacy.locked || privacy.open || safetyOpen) return;
     const byId = new Map(messages.map(m => [m.id, m]));
     const visible = new Set();
     const mark = () => {
-      if (document.visibilityState !== 'visible') return;
+      if (document.visibilityState !== 'visible' || document.body.classList.contains('privacy-cover')) return;
       for (const id of visible) {
         const msg = byId.get(id);
         if (msg) onMarkRead(msg);
@@ -2366,11 +2386,13 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
     }, {root});
     root.querySelectorAll('[data-incoming]').forEach(node => observer.observe(node));
     document.addEventListener('visibilitychange', mark);
+    window.addEventListener('focus',mark);
     return () => {
       observer.disconnect();
       document.removeEventListener('visibilitychange', mark);
+      window.removeEventListener('focus',mark);
     };
-  }, [messages, onMarkRead]);
+  }, [messages, onMarkRead, privacy.locked, privacy.open, safetyOpen]);
 
   const openMenu = (msg) => {
     setMenuMsg(msg);
@@ -2447,8 +2469,13 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
   const link = links[partnerSlotNum];
   const ready = live && partnerOnline && link === 'ready';
   const recovering = Object.values(links).includes('recovering');
+  const partnerKey = safetyFingerprint?.find(fp=>fp.slot === partnerSlotNum);
+  const verified = partnerKey && checkedKeys[partnerSlotNum] === partnerKey.hex;
+  const anyChanged = Object.values(changedKeys).some(Boolean);
   const linkLabel = !live ? (connStatus === 'lost' ? t('chat.lost') : t('chat.restoring'))
     : !partnerOnline ? (partnerClaimed ? t('chat.offline') : t('chat.waiting'))
+    : changedKeys[partnerSlotNum] ? t('privacy.changed')
+    : ready && verified ? t('privacy.verified')
     : ready ? (partnerTyping ? t('chat.typing') : t('chat.secure'))
     : link === 'legacy' ? t('chat.legacy')
     : link === 'recovering' ? t('chat.restoring') : t('chat.connecting');
@@ -2706,7 +2733,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
                             width: 9, height: 9, borderRadius: '50%',
                             background: '#06050c',
                             display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                            <StatusDot online={live && pp.online && links[pp.slot] === 'ready'} size={6} />
+                            <StatusDot online={live && pp.online && links[pp.slot] === 'ready' && !changedKeys[pp.slot]} size={6} />
                           </div>
                         </div>
                       ))}
@@ -2750,7 +2777,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
                     width: 12, height: 12, borderRadius: '50%',
                     background: '#06050c',
                     display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                    <StatusDot online={ready} size={8} />
+                    <StatusDot online={ready && !anyChanged} size={8} />
                   </div>
                 </div>
 
@@ -2760,7 +2787,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
                     title={partnerFriendly ? (partnerFriendly + ' · ' + partnerLetter) : ('anonymous · ' + partnerLetter)}>
                     {partnerFriendly || ('anonymous · ' + partnerLetter)}
                   </div>
-                  <div className="link-state" role="status" data-state={ready ? 'ready' : !live ? connStatus : link || 'waiting'}>
+                  <div className={anyChanged ? 'link-state key-changed':'link-state'} role="status" data-state={ready ? 'ready' : !live ? connStatus : link || 'waiting'}>
                     {linkLabel}
                   </div>
                 </div>
@@ -2901,6 +2928,9 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
           </div>
         </div>
 
+        {anyChanged && <button className="key-warning" onClick={()=>setSafetyOpen(true)}>
+          {t('privacy.changed')} · {t('privacy.review')}
+        </button>}
         {(!live || recovering) && (
           <div className="reconnect-bar" role="status">
             <span>{!live ? (connStatus === 'lost' ? t('chat.conn_lost') : t('chat.conn_unstable'))
@@ -3656,6 +3686,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
         <SafetyNumbersModal
           palette={palette}
           fingerprint={safetyFingerprint}
+          checkedKeys={checkedKeys} verifyKey={verifyKey} changedKeys={changedKeys}
           onClose={() => setSafetyOpen(false)}
           expiresAt={expiresAt}
           totalSeconds={totalSeconds}
@@ -5155,7 +5186,7 @@ function QuoteIcon({ size = 16, color = '#fff' }) {
 // Also surfaces the actual library posture for this session — KDF that fired
 // for phrase derivation, X25519 source, and whether ML-KEM-768 is available —
 // so the user can spot when something fell back to a weaker fallback.
-function SafetyNumbersModal({ palette, fingerprint, onClose,
+function SafetyNumbersModal({ palette, fingerprint, onClose, checkedKeys, verifyKey, changedKeys,
                                expiresAt, totalSeconds, sessionHash, groupMax, participants }) {
   const p = usePalette(palette);
   const [lang] = window.Nee2Pi18n.useLang();
@@ -5254,7 +5285,7 @@ function SafetyNumbersModal({ palette, fingerprint, onClose,
               {t('chat.security')}
             </div>
           </div>
-          <button onClick={onClose} style={{
+          <button aria-label={t('privacy.close')} onClick={onClose} style={{
             background: 'none', border: 'none', cursor: 'pointer',
             color: 'rgba(255,255,255,0.3)', fontSize: 18, padding: '2px 6px',
           }}>✕</button>
@@ -5289,6 +5320,8 @@ function SafetyNumbersModal({ palette, fingerprint, onClose,
             </div>
           )}
 
+          <window.NeePrivacy.Open />
+          {active && changedKeys[active.slot] && <p className="key-changed">{t('privacy.changed')}</p>}
           {/* ── 12 words ── */}
           {words ? (
             <>
@@ -5333,6 +5366,8 @@ function SafetyNumbersModal({ palette, fingerprint, onClose,
 
           <div style={divider} />
 
+          {active && <window.NeePrivacy.Verify key={active.hex} fp={active}
+            verified={checkedKeys[active.slot]===active.hex} onVerify={match=>verifyKey(active,match)}/>}
           {/* ── How to verify ── */}
           <div style={sectionLabel}>{t('safety.section.howto')}</div>
           {[

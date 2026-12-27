@@ -56,12 +56,12 @@ Reporters are credited unless they request otherwise.
 
 ## Production deployment requirements
 
-When self-hosting, set these environment variables before exposing the relay
-to the internet:
+Manage secrets outside the checkout. Never log admin headers, login credentials or request URLs. Check proxy, CDN, journal and backup retention separately.
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `ADMIN_KEY` | **Yes** | Protects `/r/admin/*` endpoints. If unset, the server falls back to a well-known default key and logs a warning at startup. Any publicly accessible instance **must** set this. |
+| `ADMIN_KEY` | No | Leave empty to disable administration. Supply an explicit unique secret to enable it. Legacy placeholder keys and `ADMIN_KEY_AUTOGEN` are ignored. |
+| `ADMIN_ROOM_DETAILS` | No | Authenticated statistics omit room details unless set to `1`. |
 | `PORT` | No | Listening port (default `8787`) |
 | `HOST` | No | Bind address (default `0.0.0.0`) |
 
@@ -72,15 +72,12 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 
 ## Threat model — quick reference
 
-- Server is **untrusted**: assume it is fully compromised. Past messages
-  remain unreadable (no key material is stored); impersonation is
-  detected by the [Safety Fingerprint](trust.html).
-- Network observer (passive ISP / VPN provider) sees TLS metadata
-  (room ID, traffic timing, IP). Use Tor or a VPN for network anonymity.
-- Compromised endpoint (browser / OS) breaks all guarantees — no
-  application-layer crypto can rescue a malicious runtime.
-- Shared secret is the **phrase** — the entire model rests on choosing
-  it well and sharing it out-of-band.
+- The relay handles credential material, routing, public keys, ciphertext, receipt events and timing. Treat access to these as sensitive. Room data lives in process memory. Infrastructure and crash logs have independent retention.
+- The host delivers executable client code. Verify the release from a trusted device. A malicious client or compromised browser can access plaintext and saved logins.
+- Use a random room phrase and a unique personal password. The relay sees the room identifier. Compare each pair's fingerprint through a trusted second channel and repeat after key changes.
+- Network intermediaries can observe endpoints, sizes and timing. TLS terminators see requests. WebRTC may reveal an IP address to peers.
+
+[Release verification and independent review handoff](REVIEW.md) describes reproducibility, test scope and open review items.
 
 See [README.md](README.md#security-model) and [trust.html](trust.html)
 for a longer treatment.
