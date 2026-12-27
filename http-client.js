@@ -1,13 +1,13 @@
-// http-client.js — POST + long-poll transport for Nee2P.
+// http-client.js — PUT + SSE transport for Nee2P.
 //
 // Exposes window.Nee2PWS with the same shape as the WebSocket client adapter,
 // so nee2p-app.jsx doesn't care which transport it uses. Works through any HTTP
 // proxy / CDN that doesn't pass the WebSocket Upgrade header.
 //
 // Protocol:
-//   POST  {basePath}r/claim  {room, passwordHash, ttlMs?}
-//   POST  {basePath}r/send   {token, type, ...payload}
-//   GET   {basePath}r/poll?token=…       (long-poll, 25s hold)
+//   PUT   {basePath}r/claim  {room, passwordHash, ttlMs?}
+//   PUT   {basePath}r/send   {token, type, ...payload}
+//   GET   {basePath}r/stream?v=1  (bearer token in the Authorization header)
 (function (g) {
   function createClient({ room, handlers = {} }) {
     const basePath = location.pathname.replace(/[^/]*$/, '');
@@ -22,7 +22,7 @@
     }
 
     function dispatch(m) {
-      if (!m || typeof m.type !== 'string') return;
+      if (stopped || !m || typeof m.type !== 'string') return;
       const fn = handlers[handlerName(m.type)];
       if (typeof fn === 'function') fn(m);
       else if (handlers.onAny) handlers.onAny(m);
@@ -85,9 +85,9 @@
         if (!r.ok) {
           let err;
           try { err = await r.json(); } catch { err = { ok: false }; }
-          return err;
+          return { ...err, ok: false, status: r.status };
         }
-        return r.json();
+        return await r.json();
       } catch (e) {
         return { ok: false, reason: e?.name === 'AbortError' ? 'timeout' : 'network' };
       }
@@ -99,19 +99,42 @@
     // trip is dramatically faster than even a serial chain.
     const BATCH_WINDOW_MS = 80;
     const pendingItems = [];
+    const cancelled = new Set();
     let batchTimer = null;
     let batchInFlight = false;
 
     function flushBatch() {
       batchTimer = null;
-      if (batchInFlight || pendingItems.length === 0) return;
+      if (stopped || batchInFlight || pendingItems.length === 0) return;
       const items = pendingItems.splice(0);
       batchInFlight = true;
       const body = items.length === 1
         ? { token, ...items[0] }
         : { token, items };
-      post('send', body)
-        .catch(() => {})
+      const messages = items.filter(item => item.type === 'msg');
+      // Only retry messages with stable IDs. Replaying a whole batch would
+      // also repeat toggles, read receipts and handshake side effects.
+      async function deliver() {
+        let out = await post('send', body);
+        if (stopped || !messages.length) return;
+        if (!out?.ok && (!out?.status || [502, 503, 504].includes(out.status))) {
+          await sleep(500);
+          if (stopped) return;
+          const retry = messages.filter(m => !cancelled.has(m.id));
+          if (!retry.length) return;
+          out = await post('send', { token, items: retry });
+        }
+        if (stopped) return;
+        const stored = new Set(out?.ok ? (out.ids || [out.id]) : []);
+        for (const { id } of messages) {
+          if (cancelled.delete(id)) continue;
+          const reason = out?.errors?.find(e => e.id === id)?.reason || out?.reason;
+          dispatch(stored.has(id) ? { type: 'msg-stored', id }
+            : { type: 'send-error', id, of: 'msg', reason: reason || 'unconfirmed' });
+        }
+      }
+      deliver()
+        .catch(() => messages.forEach(({id}) => dispatch({ type: 'send-error', of: 'msg', id })))
         .finally(() => {
           batchInFlight = false;
           if (pendingItems.length) scheduleFlush(0);
@@ -129,6 +152,11 @@
     }
 
     async function send(obj) {
+      if (stopped) return;
+      if (obj.type === 'delete') {
+        cancelled.add(obj.id);
+        if (cancelled.size > 512) cancelled.delete(cancelled.values().next().value);
+      }
       // The first thing sent is always `claim` — that's how we get a token.
       if (obj.type === 'claim') {
         if (claimSent) return;
@@ -143,6 +171,7 @@
         if (obj.pubKey)    payload.pubKey    = obj.pubKey;
         if (obj.kemPubKey) payload.kemPubKey = obj.kemPubKey;
         const out = await post('claim', payload);
+        if (stopped) return;
         if (!out || !out.ok) {
           dispatch({ type: 'claim-result', ok: false, reason: out?.reason || 'failed' });
           return;
@@ -175,35 +204,23 @@
         }
         if (out.batch && out.batch.length) dispatch({ type: 'msg-batch', items: out.batch });
         handlers.onOpen && handlers.onOpen();
-        // Best-effort: wire up Web Push so the inactive tab can still nudge
-        // the user when the peer sends something. Errors are swallowed —
-        // push is an enhancement, not a hard requirement.
-        try {
-          window.Nee2PPush && window.Nee2PPush.init && window.Nee2PPush.init(basePath);
-          if (window.Nee2PPush && window.Nee2PPush.enable) {
-            await window.Nee2PPush.enable(token, basePath);
-          }
-        } catch {}
         streamLoop();
         while (queue.length) enqueueSend(queue.shift());
+        // Web Push is optional. Never delay the stream for service worker
+        // readiness, a permission prompt or a push provider.
+        if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+          g.Nee2PPush?.enable(token, basePath).catch(() => {});
+        }
         return;
       }
       if (!token) { queue.push(obj); return; }
       enqueueSend(obj);
     }
 
-    // SSE: one long-lived GET, server pushes each event the moment it
-    // happens. Replaces the old long-poll loop (which had a ~100ms gap
-    // between events due to closing and re-opening the connection).
-    //
-    // Connection-status telemetry (FIX 6): we fire handlers.onConnectionStatus
-    // with one of 'live' | 'reconnecting' | 'lost' so the UI can surface a
-    // banner. 'lost' is set after > 5s of being disconnected, so we don't
-    // flash the banner on a 1-packet hiccup. SSE is also where the
-    // session-token leaks into Caddy access logs as ?token=… — EventSource
-    // doesn't support custom headers (browser limitation), so we keep the
-    // URL form here. Mitigated by the short relay session TTL.
-    let activeEs = null;
+    // Fetch the SSE stream with a bearer header. Native EventSource would
+    // require a session token in a URL that proxies may record.
+    let activeStream = null;
+    let reconnectTimer = null;
     let lastConnStatus = null;
     let lostTimer = null;
     function emitConnStatus(state) {
@@ -211,69 +228,78 @@
       lastConnStatus = state;
       try { handlers.onConnectionStatus && handlers.onConnectionStatus(state); } catch {}
     }
-    function streamLoop() {
+    async function streamLoop() {
       if (stopped || !token) return;
-      // EventSource doesn't accept custom headers — token MUST stay in the
-      // URL here. This is a known privacy/log-hygiene tradeoff documented in
-      // FIX 9; mitigated by short session TTL and Caddy log scrubbing.
-      const url = origin + basePath + 'r/stream?token=' + encodeURIComponent(token);
-      // withCredentials: true is REQUIRED so the proxy bypass cookie set by the
-      // PUT /claim response is also sent on the EventSource handshake. Without
-      // it, fronting proxies (Caddy / Pinggy / tunnel) treat the SSE request as
-      // an anonymous client, return an interstitial HTML body, and onmessage
-      // never fires — the loop appears "live" but no events ever flow.
-      const es = new EventSource(url, { withCredentials: true });
-      activeEs = es;
-      es.onopen = () => {
-        if (lostTimer) { clearTimeout(lostTimer); lostTimer = null; }
+      const ctrl = new AbortController();
+      activeStream = ctrl;
+      let watchdog;
+      // The relay sends a heartbeat every 20s. A half-open mobile connection
+      // may stall indefinitely without reaching fetch's error handler.
+      function armWatchdog() {
+        clearTimeout(watchdog);
+        watchdog = setTimeout(() => ctrl.abort(), 55000);
+      }
+      armWatchdog();
+      try {
+        const response = await fetch(origin + basePath + 'r/stream?v=1', {
+          signal: ctrl.signal, credentials: 'same-origin', cache: 'no-store',
+          headers: { Accept: 'text/event-stream', Authorization: 'Bearer ' + token },
+        });
+        if (stopped) return;
+        if (response.status === 401) {
+          dispatch({ type: 'room-expired' });
+          close();
+          return;
+        }
+        if (!response.ok || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
+          throw new Error('stream-unavailable');
+        }
+        clearTimeout(lostTimer);
+        lostTimer = null;
         emitConnStatus('live');
-      };
-      es.onmessage = (e) => {
-        // First message implies open; fire 'live' as a fallback for browsers
-        // that don't reliably trigger onopen on every reconnect.
-        if (lastConnStatus !== 'live') {
-          if (lostTimer) { clearTimeout(lostTimer); lostTimer = null; }
-          emitConnStatus('live');
+        // Our relay emits exactly one data line per JSON event. Preserve
+        // partial lines and split UTF-8 sequences across arbitrary chunks.
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let rest = '';
+        while (!stopped) {
+          const {value, done} = await reader.read();
+          if (done || stopped) break;
+          armWatchdog();
+          const lines = (rest + decoder.decode(value, {stream:true})).split('\n');
+          rest = lines.pop();
+          for (const line of lines) {
+            if (!line.startsWith('data:')) continue;
+            try { dispatch(JSON.parse(line.slice(5))); } catch {}
+          }
         }
-        try { dispatch(JSON.parse(e.data)); } catch {}
-      };
-      es.onerror = () => {
-        // Tell the UI we're trying to reconnect; if it lasts > 5s, escalate
-        // to 'lost'. Both states render the orange/red banner above the
-        // chat list in ChatScreen.
-        emitConnStatus('reconnecting');
-        if (!lostTimer) {
-          lostTimer = setTimeout(() => emitConnStatus('lost'), 5000);
+      } catch {
+        // Network errors, aborted reads and a closed stream all reconnect.
+      } finally {
+        clearTimeout(watchdog);
+        ctrl.abort();
+        activeStream = null;
+        if (!stopped) {
+          if (!lostTimer) {
+            emitConnStatus('reconnecting');
+            lostTimer = setTimeout(() => emitConnStatus('lost'), 5000);
+          }
+          reconnectTimer = setTimeout(streamLoop, 1500);
         }
-        // EventSource auto-reconnects, but if the relay 401'd us we want to
-        // stop and surface room-expired instead of looping forever.
-        if (es.readyState === EventSource.CLOSED) {
-          activeEs = null;
-          if (stopped) return;
-          // attempt a probe poll to learn whether the session is dead
-          fetchWithTimeout(origin + basePath + 'r/poll?token=' + encodeURIComponent(token),
-            { method: 'GET', cache: 'no-store',
-              headers: { 'Authorization': 'Bearer ' + token } }, 5000)
-            .then(r => {
-              if (r.status === 401) {
-                dispatch({ type: 'room-expired' });
-                stopped = true;
-                if (lostTimer) { clearTimeout(lostTimer); lostTimer = null; }
-                handlers.onClose && handlers.onClose();
-              } else {
-                setTimeout(streamLoop, 1000);
-              }
-            })
-            .catch(() => setTimeout(streamLoop, 1500));
-        }
-      };
+      }
     }
 
     function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     function close() {
+      if (stopped) return;
       stopped = true;
-      if (activeEs) { try { activeEs.close(); } catch {} activeEs = null; }
+      clearTimeout(batchTimer);
+      clearTimeout(lostTimer);
+      pendingItems.length = queue.length = 0;
+      cancelled.clear();
+      clearTimeout(reconnectTimer);
+      activeStream?.abort();
       if (token) {
         // fire-and-forget leave so the relay marks us offline immediately.
         // sendBeacon would use POST, which Yandex CDN drops — fetch PUT works.
@@ -287,7 +313,7 @@
             },
             body: JSON.stringify({ token, type: 'leave' }),
             keepalive: true,
-          });
+          }).catch(() => {});
         } catch {}
       }
       handlers.onClose && handlers.onClose();
@@ -315,20 +341,14 @@
     // ── Encrypted blob upload / download ────────────────────
     //
     // Bypasses the 80ms batching queue (different shape, different cap, and we
-    // want the round-trip latency to be one fetch). 60s timeout per blob op —
-    // enough headroom for a 5MB image over a flaky mobile connection.
-    // FIX 9: send the session token in the Authorization header so it doesn't
-    // hit Caddy access.log as ?token=…. We KEEP `?token=` in the URL too so
-    // an older server (or a request handler that hasn't been updated yet)
-    // keeps working — the relay accepts either. Drop the URL form once every
-    // deployed server reads the header.
+    // want one request). Allow more time for large uploads.
+    // Blob endpoints accept bearer authentication. Keep tokens out of URLs.
     async function uploadBlob(bytes, mime) {
       if (!token) throw new Error('not-claimed');
       const body = bytes instanceof Uint8Array ? bytes
         : (bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : new Uint8Array(bytes));
       const u = origin + basePath + 'r/blob'
-        + '?token=' + encodeURIComponent(token)
-        + '&mime='  + encodeURIComponent(mime || 'application/octet-stream')
+        + '?mime='  + encodeURIComponent(mime || 'application/octet-stream')
         + '&size='  + String(body.length);
       const r = await fetchBlobWithRetry(u, {
         method: 'PUT',
@@ -339,7 +359,7 @@
         body,
         credentials: 'same-origin',
         cache: 'no-store',
-      }, 60000);
+      }, Math.max(60000, Math.ceil(body.length / 262144) * 1000));
       if (!r.ok) {
         let err;
         try { err = await r.json(); } catch { err = { ok: false, reason: 'http-' + r.status }; }
@@ -350,8 +370,7 @@
 
     async function downloadBlob(blobId) {
       if (!token) throw new Error('not-claimed');
-      const u = origin + basePath + 'r/blob/' + encodeURIComponent(blobId)
-        + '?token=' + encodeURIComponent(token);
+      const u = origin + basePath + 'r/blob/' + encodeURIComponent(blobId);
       const r = await fetchBlobWithRetry(u, {
         method: 'GET',
         headers: { 'Authorization': 'Bearer ' + token },
@@ -369,7 +388,8 @@
         window.removeEventListener('beforeunload', unloadHandler);
         close();
       },
-      isOpen: () => !!token,
+      isOpen: () => !!token && !stopped,
+      enablePush: () => !stopped && token && g.Nee2PPush?.enable(token, basePath),
       uploadBlob,
       downloadBlob,
     };

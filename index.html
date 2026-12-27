@@ -2,7 +2,8 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no, viewport-fit=cover" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="referrer" content="no-referrer" />
 <meta name="theme-color" content="#06060a" />
 <title>Nee2P. — anonymous paired messenger</title>
 
@@ -63,7 +64,7 @@
     min-height: 100vh;
     overflow: hidden;
     overscroll-behavior: none;
-    /* App-like behaviour: no pinch-zoom, no iOS text-size adjust, no
+    /* App-like behaviour: no iOS text-size adjust, no
        double-tap-to-zoom, no pull-to-refresh, no rubber-band scroll. */
     -webkit-text-size-adjust: 100%;
     text-size-adjust: 100%;
@@ -205,6 +206,7 @@
   }
   [data-mid], [data-share-card] { transition: filter 0.18s ease; }
 </style>
+<link rel="stylesheet" href="shell.css">
 </head>
 <body>
 <div id="stage">
@@ -273,20 +275,13 @@ window.addEventListener('error', function (e) {
   if (!stage) return;
   if (stage.dataset.hadError === '1') return;
   stage.dataset.hadError = '1';
-  var msg = (e && (e.message || (e.error && e.error.message))) || 'unknown error';
-  var src = (e && (e.filename || (e.error && e.error.fileName))) || '';
-  stage.innerHTML =
-    '<div style="position:fixed;inset:0;padding:24px;background:#06060a;color:#fff;' +
-    'font:14px/1.5 system-ui,-apple-system,sans-serif;overflow:auto">' +
-      '<div style="font-weight:600;margin-bottom:8px">Nee2P. — ошибка загрузки</div>' +
-      '<div style="color:rgba(255,255,255,0.7);white-space:pre-wrap;word-break:break-word">' +
-        msg.replace(/[<>&]/g, function (c) { return ({'<':'&lt;','>':'&gt;','&':'&amp;'})[c]; }) +
-        (src ? '\n\n@ ' + src : '') +
-      '</div>' +
-      '<div style="margin-top:18px;color:rgba(255,255,255,0.4);font-size:12px">' +
-        'Жёсткая перезагрузка: Cmd/Ctrl + Shift + R' +
-      '</div>' +
-    '</div>';
+  // Do not expose error payloads, tokens or file URLs in a public screen.
+  if (stage.querySelector('[data-screen]')) return;
+  var retry = document.createElement('button');
+  retry.textContent = 'Nee2P · Reload / Повторить загрузку';
+  retry.style.cssText = 'margin:auto;padding:16px;border-radius:12px;background:#213450;color:white;border:none;cursor:pointer';
+  retry.onclick = function () { location.reload(); };
+  stage.replaceChildren(retry);
 }, true);
 </script>
 
@@ -299,33 +294,17 @@ window.addEventListener('error', function (e) {
         try { console.warn('sw register failed', e); } catch (_) {}
       });
     });
-    // Pick up deploys without EVER interrupting the user. When a new SW takes
-    // control we used to reload the page immediately (and later, after the
-    // handshake complaints, after a delay) — either way users saw the page
-    // "reload by itself", sometimes mid session-creation. Now:
-    //   • a small non-blocking "update available" pill appears (click = reload
-    //     now, at a moment the user picks);
-    //   • if the tab is HIDDEN we reload silently — the user never sees a
-    //     flicker, and the next time they switch to the tab it's already fresh.
-    //   • IMPORTANT: only react when an *existing* SW was in control (a SW
-    //     *update*, not a first install). On a brand-new origin the page loaded
-    //     fresh already — nothing to refresh.
+    // Reload only on request. A hidden tab can hold unsent text or a call.
     var hadController = !!navigator.serviceWorker.controller;
     var refreshing = false;
     navigator.serviceWorker.addEventListener('controllerchange', function () {
       if (!hadController) return; // first install on this origin — nothing to do
       if (refreshing) return;
       refreshing = true;
-      // Silent reload while hidden — the user can't observe it.
-      document.addEventListener('visibilitychange', function onVis() {
-        if (!document.hidden) return;
-        document.removeEventListener('visibilitychange', onVis);
-        location.reload();
-      });
       // Visible tab: non-blocking pill. Clicking reloads on the user's terms.
       try {
-        var pill = document.createElement('div');
-        pill.textContent = '↻ Доступно обновление — перезагрузить?';
+        var pill = document.createElement('button');
+        pill.textContent = window.Nee2Pi18n?.t('app.update') || 'Reload to update';
         pill.setAttribute('role', 'button');
         pill.setAttribute('tabindex', '0');
         pill.onclick = function () { location.reload(); };
@@ -404,23 +383,7 @@ window.addEventListener('error', function (e) {
   getLang(), useLang() hook. Lang stored in localStorage('nee2p_lang').
   Auto-detects RU/EN from navigator.language on first visit.
 -->
-<script>
-// Hourly cache-bust for the string dictionary — same trick as the JSX loader
-// below. Without a busting query the Service Worker precache can serve a
-// STALE i18n.js alongside freshly-loaded JSX (the JSX files carry ?v=, the
-// dictionary didn't), and every new UI string shows up as its raw key.
-(function () {
-  var d = new Date();
-  var v = d.getUTCFullYear()
-        + String(d.getUTCMonth() + 1).padStart(2, '0')
-        + String(d.getUTCDate()).padStart(2, '0')
-        + String(d.getUTCHours()).padStart(2, '0');
-  var s = document.createElement('script');
-  s.src = 'i18n.js?v=' + v;
-  s.async = false; // dynamic scripts are async by default; force queue order
-  document.head.appendChild(s);
-})();
-</script>
+<script src="i18n.js"></script>
 <script src="webrtc.js"></script>
 
 <!--
@@ -433,23 +396,9 @@ window.addEventListener('error', function (e) {
 <script src="net-probe.js"></script>
 <script src="transport.js"></script>
 
-<script>
-// Auto cache-bust: version = YYYYMMDDHH (UTC), changes every hour.
-// No manual bumping needed — browsers always load the current hour's copy.
-(function () {
-  var d = new Date();
-  var v = d.getUTCFullYear()
-        + String(d.getUTCMonth() + 1).padStart(2, '0')
-        + String(d.getUTCDate()).padStart(2, '0')
-        + String(d.getUTCHours()).padStart(2, '0');
-  ['nee2p-ui.jsx', 'nee2p-screens.jsx', 'nee2p-app.jsx'].forEach(function (f) {
-    var s = document.createElement('script');
-    s.type = 'text/babel';
-    s.src = f + '?v=' + v;
-    s.async = false; // keep ui → screens → app load order deterministic
-    document.head.appendChild(s);
-  });
-})();
-</script>
+<!-- Parser order matters. Babel runs after the dictionary is available. -->
+<script type="text/babel" src="nee2p-ui.jsx"></script>
+<script type="text/babel" src="nee2p-screens.jsx"></script>
+<script type="text/babel" src="nee2p-app.jsx"></script>
 </body>
 </html>

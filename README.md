@@ -44,7 +44,7 @@ Sessions are identified by a secret phrase. Share the phrase out-of-band; the se
 - **Argon2id** KDF (t=3, m=64 MiB, p=1) — phrase never leaves the browser
 - **AES-256-GCM** with a fresh 12-byte random IV per message
 - **Safety Fingerprint** — SHA-256 of all public keys → 12 BIP-39 words; compare out-of-band to detect MITM
-- **Dual transport** — WebSocket primary, HTTP long-poll fallback (works behind strict proxies)
+- **Relay chat** — HTTP requests and an SSE stream. The server also accepts legacy WebSocket clients
 - **WebRTC voice calls** — peer-to-peer, encrypted, no relay touches audio
 - **PWA** — installable, works offline for cached assets, Web Push notifications
 - **RAM-only relay** — no database, rooms vanish on TTL (1 h – 7 d, default 24 h)
@@ -91,12 +91,12 @@ Group sessions use a sender-keys protocol: each participant derives a pairwise H
 ```bash
 git clone https://github.com/www7man/Nee2P
 cd Nee2P
-npm install
-npm start
+npm ci
+HOST=127.0.0.1 npm start
 # → http://127.0.0.1:8787
 ```
 
-Open the URL in two browser tabs (or two devices on the same network). Create a session on one, share the phrase, join from the other.
+Open the URL in two browser profiles on this computer. Create a session on one, share the phrase, join from the other.
 
 For production self-host see [Self-host in 60 seconds](#self-host-in-60-seconds) above or [DEPLOY.md](DEPLOY.md) for the full guide.
 
@@ -107,10 +107,23 @@ See [.env.example](.env.example) for the full reference.
 | Variable      | Default      | Description                                   |
 |---------------|--------------|-----------------------------------------------|
 | `PORT`        | `8787`       | Port the relay listens on                     |
-| `HOST`        | `127.0.0.1`  | Bind address                                  |
-| `ADMIN_KEY`   | `nee2p-admin-local` | Auth header for `/r/admin/stats`       |
+| `HOST`        | `0.0.0.0`    | Set `127.0.0.1` for local-only use |
+| `ADMIN_KEY`   | unset        | Admin API disabled by default |
+| `ADMIN_KEY_AUTOGEN` | unset   | `1` generates a temporary admin key at startup |
 
-Web Push VAPID keys are read from `~/.nee2p-vapid.json` — generate once with `npx web-push generate-vapid-keys` and write the JSON manually. Push is optional.
+The relay reads Web Push VAPID keys from `~/.nee2p-vapid.json` and generates them if missing. Notifications are optional.
+
+### Local browser tests
+
+With Chrome installed and `npm ci` complete, run the following from the repository root.
+
+```bash
+driver=$(mktemp -d)
+npm install --prefix "$driver" --ignore-scripts --no-audit --no-fund playwright-core@1.51.1
+NODE_PATH="$driver/node_modules" node tools/smoke-browser.cjs
+```
+
+This starts a separate loopback relay with a temporary home directory and isolated profiles. The test replaces public tracker signalling and disables external ICE servers. The five `tools/smoke-*.js` checks run separately as shown in [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
 ---
 
@@ -129,12 +142,12 @@ All paths end up at the same `~50 MB` Node process listening on one port. The re
 
 ## Server API
 
-The relay is a thin message bus. It never stores or logs message content.
+The relay buffers encrypted messages and files in RAM, subject to room lifetime and size limits.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET`  | `/ws?room=<hex32>` | WebSocket upgrade — primary transport |
-| `PUT`  | `/r/claim` | Claim a slot in a room (HTTP fallback) |
+| `GET`  | `/ws?room=<hex32>` | WebSocket upgrade for legacy clients |
+| `PUT`  | `/r/claim` | Claim a slot in a room |
 | `PUT`  | `/r/send`  | Send an encrypted message |
 | `GET`  | `/r/poll`  | Long-poll for new messages |
 | `GET`  | `/r/stream`| SSE stream for new messages |
@@ -146,17 +159,18 @@ The relay is a thin message bus. It never stores or logs message content.
 
 ```
 index.html          — shell, loads vendor libs + JSX app
+shell.css           — responsive layout and focus styles
 nee2p-app.jsx       — root React component, state machine
 nee2p-screens.jsx   — screen components (Welcome, Created, Join, Chat, …)
 nee2p-ui.jsx        — design system (GlassButton, palette, icons, …)
 server.js           — Node.js relay backend (~1500 lines, no framework)
 crypto.js           — all crypto primitives (Argon2id, X25519, ML-KEM, AES-GCM)
-http-client.js      — HTTP long-poll transport + HushPeek helper
+http-client.js      — HTTP requests, SSE and room lookup
 ws-client.js        — WebSocket transport
 webrtc.js           — WebRTC peer-to-peer audio calls
 persistence.js      — IndexedDB session persistence
 push.js             — Web Push subscription handling
-sw.js               — Service Worker (network-first navigation, cache-first assets)
+sw.js               — Service worker with a versioned cache of public assets
 manifest.json       — PWA manifest
 trust.html          — Transparency page: how to verify we have no backdoors
 admin.html          — Admin dashboard (rooms, sessions, blobs, uptime)
@@ -168,16 +182,11 @@ tools/              — Dev utilities (icon generator, wire-format smoke test)
 
 ## Security model
 
-**What the server sees:** room ID (MD5 of phrase), slot index, `{iv, ct}` blobs, timestamps.
+**Relay.** The client sends a room identifier (MD5 of the normalized phrase), slot credentials in hashed form, public keys and encrypted payloads. The relay can observe IP addresses, message timing, sizes and attachment types. A short phrase can be guessed from its identifier. Use a generated phrase and compare safety fingerprints over a separate trusted channel. A compromised host could serve a modified client.
 
-**What the server cannot see:** the phrase, any key material, plaintext messages, participant identity.
+**Keys and history.** This client requires X25519 and ML-KEM-768 before claiming a slot. Each participant wraps a fresh sender key for the current participants. A new join or a fresh key exchange can make earlier messages and files unavailable. Text queued before pairing lives in the open tab only. Remembering a room stores encrypted login data in the browser. Anyone with access to this profile may be able to reopen it.
 
-**Trust boundary:** the server is fully compromised → attacker still cannot read past messages (no key material stored) and cannot impersonate participants (Safety Fingerprint detects key substitution).
-
-**Limitations:**
-- Anonymity at the network level requires Tor or a VPN — the server sees IP addresses.
-- If your browser or OS is compromised, no application-layer crypto helps.
-- The phrase is the shared secret — choose one that is hard to guess and share it over a separate channel.
+**Optional connections.** Direct is experimental and works between two peers. It uses external WebTorrent trackers for discovery and WebRTC for transport. Direct, calls and network diagnostics can disclose your IP address. Push notifications use your browser's push service. The public shell can start offline after installation. New relay conversations still need a connection.
 
 See [trust.html](trust.html) for a user-facing explanation with step-by-step self-verification instructions, and [SECURITY.md](SECURITY.md) for the disclosure policy.
 

@@ -22,6 +22,40 @@
 
   const TRANSLATIONS = {
     ru: {
+      'chat.replaced': "Вход с этим паролем выполнен в другом окне. Это подключение закрыто.",
+      'flow.crypto_required': "Не удалось подготовить ключи X25519 и ML-KEM. Обновите приложение и повторите попытку.",
+      'chat.no_hybrid': "Участник не передал оба открытых ключа. Попросите его обновить приложение.",
+      'welcome.home': "Чат без аккаунта",
+      'welcome.subtitle': "До 8 участников. Для входа нужны общая фраза и личный пароль.",
+      'welcome.direct': "Один на один по общей фразе. При прямом подключении собеседник может узнать ваш IP.",
+      'welcome.encrypted': "Сквозное шифрование",
+      'welcome.file_hint': "Файл через QR",
+      'welcome.note_hint': "Записка по коду",
+      'welcome.saved': "На этом устройстве",
+      'direct.instructions': "Передайте фразу собеседнику по другому каналу. Оба выберите Direct и нажмите «Подключиться». Чат завершится через сутки или при выходе.",
+      'direct.retry': "Не удалось связаться. Сверьте фразу и подключитесь одновременно.",
+      'direct.copy': "Копировать",
+      'direct.leave': "Завершить прямое соединение и очистить чат?",
+      'direct.wait': "Ищем собеседника…",
+      'chat.call_privacy': "Звонок использует внешние STUN-серверы. Они и собеседник могут видеть ваш IP-адрес. Продолжить?",
+      'app.update': "Доступно обновление · Перезагрузить",
+      'chat.leave_pending': "Выйти? Неотправленные сообщения исчезнут из этой вкладки.",
+      'chat.failed': "Не отправлено",
+      'chat.queued': "Ждёт подключения",
+      'chat.sending': "Отправка…",
+      'chat.accepted': "Принято для доставки",
+      'chat.read_status': "Прочитано",
+      'chat.push': "Включить уведомления без текста сообщений",
+      'chat.push_failed': "Уведомления выключены",
+      'chat.attach_wait': "Вложения доступны после подключения через Relay",
+      'fastnote.range': "Укажите целое число минут или часов от 1 минуты до 48 часов.",
+      'fastnote.count': "Укажите от 1 до 100 открытий.",
+      'fastnote.large': "Заметка слишком большая. Сократите текст.",
+      'fastnote.until': "Удаление не позднее",
+      'fastnote.conflict': "Этот код уже занят. Сгенерируйте другой.",
+      'mode.run_checks': "Проверить сеть",
+      'mode.probe_confirm': "Проверка обратится к публичным трекерам и STUN-серверам. Они смогут видеть ваш IP-адрес. Продолжить?",
+      'mode.direct_confirm': "В Direct публичные трекеры, STUN-серверы и собеседник могут видеть ваш IP-адрес. Использовать Direct в этой вкладке?",
       // ── Welcome ──────────────────────────────────────────────────────────
       'welcome.tagline':   'Это безопасно.',
       'welcome.phrases':   ['один код', 'один секрет', 'ключи стираются', 'ни следа'],
@@ -47,9 +81,9 @@
 
       // ── FastNote (RAM-only зашифрованные заметки) ───────────────────────
       'fastnote.title':        'Защищённые заметки',
-      'fastnote.desc':         'Текст шифруется на вашем устройстве: сервер хранит только шифротекст в RAM и без кода не может его прочитать — даже его владелец.',
-      'fastnote.ram':          'Хранится только в памяти сервера: перезапуск или выключение — и все заметки пропадают навсегда. Баз данных нет.',
-      'fastnote.choose':       'Вы хотите создать или открыть?',
+      'fastnote.desc': "Текст шифруется на устройстве. Отправьте случайный код получателю по доверенному каналу.",
+      'fastnote.ram': "При перезапуске сервера заметка исчезнет, даже если срок ещё не истёк.",
+      'fastnote.choose': "Выберите действие",
       'fastnote.create':       'Создать заметку',
       'fastnote.create.desc':  'Зашифровать текст и получить код открытия',
       'fastnote.open':         'Открыть заметку',
@@ -91,7 +125,7 @@
       'created.waiting':         'Ожидание собеседника…',
       'created.connected':       'Собеседник подключился',
       'created.step1.title':     'Секретная фраза',
-      'created.step1.hint':      'Фраза — ваш общий секрет. Она обрабатывается в браузере через Argon2id; на сервер уходит только MD5-хеш — восстановить фразу по нему невозможно.',
+      'created.step1.hint': "Используйте случайный код и передайте его участникам по доверенному каналу. Сервер видит хеш фразы, поэтому короткие фразы легко угадать.",
       'created.step1.placeholder': 'например: пушкин-кафе-22',
       'created.step1.random':    '⤵ случайный код',
       'created.step1.next_generate': 'Сгенерировать и продолжить',
@@ -150,8 +184,8 @@
       'flow.create.failed':          'Не удалось создать сессию.',
       'flow.join.failed_retry':      'Не удалось подключиться. Попробуй ещё раз.',
       'flow.join.check_phrase':      'Не удалось подключиться. Проверь фразу и пароль.',
-      'chat.banner.partner_offline': 'Партнёр сейчас оффлайн. Сообщения придут ему, как только он вернётся.',
-      'chat.banner.group_pending':   'Не все участники вошли. Сообщения дойдут после входа.',
+      'chat.banner.partner_offline': 'Собеседник не в сети. Для отправки оставьте вкладку открытой.',
+      'chat.banner.group_pending':   'Новые участники увидят только сообщения после своего входа.',
       'chat.banner.group_offline':   'Часть участников сейчас оффлайн.',
       'chat.rekeying':               'Восстанавливаем шифрование — сообщения придут сразу после восстановления',
       'confirm.close_session':       'Закрыть сессию? Сообщения исчезнут навсегда.',
@@ -173,7 +207,7 @@
       'pwd.hint':          'Минимум 4 символа',
       'pwd.connect':       'Подключиться',
       'pwd.remember':      'Запомнить на этом устройстве',
-      'pwd.remember_desc': 'После закрытия вкладки сессия откроется автоматически. Фраза и пароль будут зашифрованы в браузере.',
+      'pwd.remember_desc': "Браузер сохранит зашифрованные данные входа. Любой с доступом к этому профилю сможет вернуться в чат.",
       'pwd.strength':      ['слишком короткий', 'слабый', 'нормально', 'хорошо', 'надёжный'],
       'pwd.step_label':    'шаг 2 из 2 · ваш секрет',
       'pwd.headline_top':  'Придумайте',
@@ -419,7 +453,7 @@
       'info.heading_top':           'Семь правил,',
       'info.heading_bottom':        'на которых стоит Nee2P.',
       'info.algorithm_label':       'Алгоритм:',
-      'info.algorithm_body':        'Argon2id для деривации из фразы (PBKDF2 600k как fallback), гибридное эфемерное рукопожатие X25519 + ML-KEM-768 для общего секрета (forward secrecy + постквантовая стойкость), AES-256-GCM для шифра сообщений с уникальным IV (96 бит) на каждый пакет. Ключи никогда не покидают устройство; сервер видит только зашифрованные блобы и редактирует токены сессии из access-логов.',
+      'info.algorithm_body': "Браузеры используют X25519 и ML-KEM-768 для обмена ключами и AES-256-GCM с отдельным IV для каждого сообщения. Сверьте отпечатки по доверенному каналу. Релей видит адрес подключения, идентификатор комнаты, размеры и время передачи.",
       'info.trust_label':           'Доверие:',
       'info.trust_body':            'мы не можем читать ваши сообщения. Это не обещание, а свойство протокола — у нас нет ключей.',
 
@@ -467,7 +501,7 @@
 
       // ── Chat banners ─────────────────────────────────────────────────────
       'chat.partner_not_logged_in':
-        'Партнёр ещё не вошёл по своему паролю. Сообщения сохранятся и придут ему при входе.',
+        'Ждём собеседника. Текст отправится после подключения, пока эта вкладка открыта.',
       'chat.restored_banner_prefix': 'Сессия восстановлена · слотов:',
       'chat.created_banner_prefix':  'Сессия создана · слотов:',
 
@@ -501,13 +535,13 @@
       'mode.active':                         'активен',
 
       'mode.relay.name':                     'Релей Nee2P.',
-      'mode.relay.desc':                     'Через сервер Nee2P. Работает всегда.',
+      'mode.relay.desc':                     'Через сервер Nee2P. Релей видит IP подключения.',
       'mode.relay.row_server':               'Сервер отвечает',
       'mode.relay.row_tls':                  'TLS-соединение',
       'mode.relay.row_latency':              'Латентность',
 
       'mode.direct.name':                    'Прямой P2P',
-      'mode.direct.desc':                    'WebRTC через публичный трекер. Без нашего сервера.',
+      'mode.direct.desc':                    'Для двоих. Собеседник и публичные сервисы могут видеть ваш IP.',
       'mode.direct.row_webrtc':              'WebRTC поддерживается',
       'mode.direct.row_stun':                'STUN-серверы доступны',
       'mode.direct.row_nat':                 'Тип NAT',
@@ -520,7 +554,7 @@
       'mode.local.row_mpc':                  'MultipeerConnectivity доступен',
       'mode.local.row_bt':                   'Bluetooth',
 
-      'mode.footer.phrase_works_everywhere': 'Секретная фраза работает во всех режимах.',
+      'mode.footer.phrase_works_everywhere': 'Участникам нужны одинаковый режим и общая секретная фраза.',
 
       'mode.switched_by_peer':               'Собеседник сменил режим связи.',
       'mode.fallback.title':                 'Текущий режим недоступен',
@@ -532,6 +566,40 @@
     },
 
     en: {
+      'chat.replaced': "This slot was reopened in another window. This connection has closed.",
+      'flow.crypto_required': "Could not prepare X25519 and ML-KEM keys. Update the app and try again.",
+      'chat.no_hybrid': "A participant did not supply both public keys. Ask them to update the app.",
+      'welcome.home': "Chat without an account",
+      'welcome.subtitle': "Up to 8 people. Join with a shared phrase and your own password.",
+      'welcome.direct': "One-to-one with a shared phrase. A direct connection may reveal your IP to your peer.",
+      'welcome.encrypted': "End-to-end encryption",
+      'welcome.file_hint': "File via QR",
+      'welcome.note_hint': "Note by code",
+      'welcome.saved': "On this device",
+      'direct.instructions': "Share the phrase privately. Both people should select Direct and press Connect. The chat ends after 24 hours or when either person leaves.",
+      'direct.retry': "Could not connect. Check the phrase and try connecting at the same time.",
+      'direct.copy': "Copy",
+      'direct.leave': "End the direct connection and clear this chat?",
+      'direct.wait': "Waiting for peer…",
+      'chat.call_privacy': "This call uses external STUN servers. They and your contact may see your IP address. Continue?",
+      'app.update': "Update available · Reload",
+      'chat.leave_pending': "Leave? Unsent messages will be cleared from this tab.",
+      'chat.failed': "Not sent",
+      'chat.queued': "Waiting for connection",
+      'chat.sending': "Sending…",
+      'chat.accepted': "Accepted for delivery",
+      'chat.read_status': "Read",
+      'chat.push': "Enable notifications without message previews",
+      'chat.push_failed': "Notifications are off",
+      'chat.attach_wait': "Attachments require a connected relay chat",
+      'fastnote.range': "Use whole minutes or hours between 1 minute and 48 hours.",
+      'fastnote.count': "Choose between 1 and 100 openings.",
+      'fastnote.large': "This note is too large. Shorten the text.",
+      'fastnote.until': "Expires by",
+      'fastnote.conflict': "This code is in use. Generate a different one.",
+      'mode.run_checks': "Test network",
+      'mode.probe_confirm': "This check contacts public trackers and STUN servers. They can see your IP address. Continue?",
+      'mode.direct_confirm': "Direct can expose your IP address to public trackers, STUN servers and your peer. Use Direct in this tab?",
       // ── Welcome ──────────────────────────────────────────────────────────
       'welcome.tagline':   'This is secure.',
       'welcome.phrases':   ['one code', 'one secret', 'keys erased', 'no trace'],
@@ -557,9 +625,9 @@
 
       // ── FastNote (RAM-only encrypted notes) ─────────────────────────────
       'fastnote.title':        'Secure notes',
-      'fastnote.desc':         'The text is encrypted on your device: the server only ever holds ciphertext in RAM and cannot read it without the code — not even its owner.',
-      'fastnote.ram':          'Stored only in server memory: restart or shutdown and every note is gone forever. No databases.',
-      'fastnote.choose':       'Do you want to create or open?',
+      'fastnote.desc': "Your device encrypts the note. Share the random code with the recipient over a trusted channel.",
+      'fastnote.ram': "Restarting the server erases notes even before they expire.",
+      'fastnote.choose': "Choose an action",
       'fastnote.create':       'Create a note',
       'fastnote.create.desc':  'Encrypt text and get an opening code',
       'fastnote.open':         'Open a note',
@@ -601,7 +669,7 @@
       'created.waiting':         'Waiting for contact…',
       'created.connected':       'Contact connected',
       'created.step1.title':     'Secret phrase',
-      'created.step1.hint':      'The phrase is your shared secret. It is processed in your browser via Argon2id; only the MD5 hash leaves the device — the phrase cannot be recovered from it.',
+      'created.step1.hint': "Use a random code and share it over a trusted channel. The server sees a hash of the phrase, so short phrases are easy to guess.",
       'created.step1.placeholder': 'e.g. pushkin-cafe-22',
       'created.step1.random':    '⤵ random code',
       'created.step1.next_generate': 'Generate and continue',
@@ -660,8 +728,8 @@
       'flow.create.failed':          'Could not create the session.',
       'flow.join.failed_retry':      'Could not connect. Please try again.',
       'flow.join.check_phrase':      'Could not connect. Check the phrase and password.',
-      'chat.banner.partner_offline': 'Your contact is offline. They will get your messages once they return.',
-      'chat.banner.group_pending':   'Not everyone has joined yet. Messages will arrive after they join.',
+      'chat.banner.partner_offline': 'Your contact is offline. Keep this tab open to send queued messages.',
+      'chat.banner.group_pending':   'New participants only see messages sent after they join.',
       'chat.banner.group_offline':   'Some participants are offline right now.',
       'chat.rekeying':               'Re-establishing encryption — messages will arrive right after',
       'confirm.close_session':       'Close the session? Messages will be gone forever.',
@@ -683,7 +751,7 @@
       'pwd.hint':          'At least 4 characters',
       'pwd.connect':       'Connect',
       'pwd.remember':      'Remember on this device',
-      'pwd.remember_desc': 'The session will reopen automatically after closing the tab. Phrase and password will be encrypted in the browser.',
+      'pwd.remember_desc': "This browser saves encrypted login details. Anyone with access to this profile may reopen the chat.",
       'pwd.strength':      ['too short', 'weak', 'ok', 'good', 'strong'],
       'pwd.step_label':    'step 2 of 2 · your secret',
       'pwd.headline_top':  'Choose your',
@@ -924,7 +992,7 @@
       'info.heading_top':           'Seven principles',
       'info.heading_bottom':        'Nee2P. is built on.',
       'info.algorithm_label':       'Algorithm:',
-      'info.algorithm_body':        'Argon2id for phrase derivation (PBKDF2 600k as fallback), a hybrid ephemeral X25519 + ML-KEM-768 handshake for the shared secret (forward secrecy + post-quantum resistance), and AES-256-GCM for message ciphertext with a unique 96-bit IV per packet. Keys never leave the device; the server only sees encrypted blobs and redacts session tokens from access logs.',
+      'info.algorithm_body': "Browsers use X25519 and ML-KEM-768 for key exchange and AES-256-GCM with a fresh IV per message. Compare fingerprints over a trusted channel. The relay sees connection addresses, room IDs, sizes and timing.",
       'info.trust_label':           'Trust:',
       'info.trust_body':            'we cannot read your messages. That is not a promise, it is a property of the protocol — we have no keys.',
 
@@ -972,7 +1040,7 @@
 
       // ── Chat banners ─────────────────────────────────────────────────────
       'chat.partner_not_logged_in':
-        "Partner hasn't entered their password yet. Messages will be saved and delivered when they sign in.",
+        "Waiting for your contact. Keep this tab open to send queued messages when they join.",
       'chat.restored_banner_prefix': 'Session restored · slots:',
       'chat.created_banner_prefix':  'Session created · slots:',
 
@@ -1006,13 +1074,13 @@
       'mode.active':                         'active',
 
       'mode.relay.name':                     'Nee2P. relay',
-      'mode.relay.desc':                     'Via the Nee2P server. Always works.',
+      'mode.relay.desc':                     'Via the Nee2P server. The relay sees the connecting IP.',
       'mode.relay.row_server':               'Server reachable',
       'mode.relay.row_tls':                  'TLS handshake',
       'mode.relay.row_latency':              'Latency',
 
       'mode.direct.name':                    'Direct P2P',
-      'mode.direct.desc':                    'WebRTC via public tracker. No Nee2P server.',
+      'mode.direct.desc':                    'Two people only. Public services and your peer can see your IP.',
       'mode.direct.row_webrtc':              'WebRTC supported',
       'mode.direct.row_stun':                'STUN reachable',
       'mode.direct.row_nat':                 'NAT type',
@@ -1025,7 +1093,7 @@
       'mode.local.row_mpc':                  'MultipeerConnectivity available',
       'mode.local.row_bt':                   'Bluetooth',
 
-      'mode.footer.phrase_works_everywhere': 'Your secret phrase works in every mode.',
+      'mode.footer.phrase_works_everywhere': 'Use the same mode and shared phrase on both devices.',
 
       'mode.switched_by_peer':               'Peer switched connection mode.',
       'mode.fallback.title':                 'Current mode unavailable',
@@ -1040,7 +1108,8 @@
   // ── State ────────────────────────────────────────────────────────────────
   // Default lang is English. Browser-locale auto-detect was removed by user
   // request — a stored choice wins, otherwise EN is the global default.
-  const stored = typeof localStorage !== 'undefined' && localStorage.getItem('nee2p_lang');
+  let stored;
+  try { stored = localStorage.getItem('nee2p_lang'); } catch {}
   let currentLang = (stored && LANGS.includes(stored)) ? stored : 'en';
 
   const listeners = new Set();

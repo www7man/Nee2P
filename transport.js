@@ -182,6 +182,7 @@
     // exposes send/close — so attachments threw 'no-client' and images never
     // uploaded or rendered. Bind only what the client actually has (the WS
     // transport has no blob API).
+    if (client.enablePush) handle.enablePush = client.enablePush;
     if (typeof client.uploadBlob === 'function') handle.uploadBlob = client.uploadBlob.bind(client);
     if (typeof client.downloadBlob === 'function') handle.downloadBlob = client.downloadBlob.bind(client);
     handle._emitPhase('connecting');
@@ -228,141 +229,113 @@
       throw new Error('Nee2PTransport: direct mode requires Nee2PCrypto.{deriveMasterKey,hkdf,sha1}, TrackerRendezvous.TrackerSwarm and P2PSession to be loaded');
     }
 
-    // 1. Derive infoHash + psk from the phrase.
-    const masterKey = await Crypto.deriveMasterKey(String(phrase));
-    const infoHash = await Crypto.sha1(masterKey);                         // 20 bytes
-    const enc = new TextEncoder();
-    const psk = await Crypto.hkdf(masterKey, enc.encode('nee2p.v1.psk'), 'psk', 32);
+    // The KDF returns a record. Feeding that record to Uint8Array would
+    // produce an empty input and collapse unrelated rendezvous phrases.
+    const {rawBytes} = await Crypto.deriveMasterKey(phrase);
+    if (!(rawBytes instanceof Uint8Array) || rawBytes.length !== 32) throw new Error('Invalid key');
+    const infoHash = await Crypto.sha1(rawBytes);
+    const psk = await Crypto.hkdf(rawBytes, new TextEncoder().encode('nee2p.v1.psk'), 'psk', 32);
+    rawBytes.fill(0);
     const peerId = randBytes(20);
+    const ownId = String.fromCharCode(...peerId);
+    const swarm = new TR.TrackerSwarm({infoHash, peerId, logger: log});
+    let session, timer, dropped = false, negotiating = false;
+    const offerId = randBytes(20);
+    const myOfferId = String.fromCharCode(...offerId);
 
-    log('direct-setup', { infoHashHex: hexBytes(infoHash).slice(0, 16) });
-
-    // 2. Start the swarm.
-    const swarm = new TR.TrackerSwarm({ infoHash, peerId, logger: log });
-    let session = null;
-    let dropped = false;
-    let paired = false;
-
+    function stopDiscovery() {
+      clearInterval(timer);
+      swarm.stop();
+    }
     function teardown(reason) {
       if (dropped) return;
       dropped = true;
-      try { swarm.stop(); } catch {}
-      try { session && session.close && session.close(); } catch {}
-      if (!paired) {
-        handle._emitPhase('failed');
-        handle._emitDrop(reason || 'direct-teardown');
-      } else {
-        handle._emitPhase('dropped');
-        handle._emitDrop(reason || 'direct-teardown');
-      }
+      stopDiscovery();
+      psk.fill(0);
+      session?.close();
+      handle._emitPhase('closed');
+      if (reason !== 'explicit-close') handle._emitDrop(reason);
     }
-
-    // 3. Build the p2p session. We start as initiator and may flip to
-    //    responder when an incoming offer arrives with a lower peerId.
-    function buildSession(role) {
-      const s = new P2P({
-        psk,
-        role,
-        logger: log,
-        onOpen:    () => { paired = true; handle._emitPhase('ready'); },
-        onMessage: (m) => {
-          try {
-            if (typeof m === 'string') handle._metrics.bytesIn += m.length;
-            else if (m && typeof m === 'object') handle._metrics.bytesIn += JSON.stringify(m).length;
-          } catch {}
-          handle._emitMessage(m);
-        },
-        onClose:   () => { teardown('direct-session-close'); },
-        onError:   (e) => { log('direct-session-error', e && e.message); },
-      });
+    function buildSession(isInitiator) {
+      const s = new P2P({psk, isInitiator, logger: log});
+      s.onPhase = phase => {
+        if (dropped || session !== s) return;
+        if (phase === 'failed') return teardown('direct-handshake');
+        if (phase === 'ready') {
+          stopDiscovery();
+          handle.initiator = isInitiator;
+        }
+        handle._emitPhase(phase);
+      };
+      s.onClose = () => { if (session === s) teardown('direct-session-close'); };
+      s.onMessage = text => {
+        if (session !== s || dropped) return;
+        handle._metrics.bytesIn += text.length;
+        try { handle._emitMessage(JSON.parse(text)); } catch {}
+      };
       return s;
     }
-
-    session = buildSession('initiator');
-
-    // Compare peer ids in the same binary-string form TrackerSwarm uses.
-    let myPidStr = '';
-    for (let i = 0; i < peerId.length; i++) myPidStr += String.fromCharCode(peerId[i]);
-
-    // Helper: deterministically lex-compare two binary peerId strings.
-    function lower(a, b) { return a < b; }
-
-    // 4. Hook the swarm.
-    let myOfferId = null;
-
-    swarm.onOffer = async (o) => {
-      if (paired) return;
-      // Tie-breaker: if the incoming peer has a HIGHER peerId, WE are the
-      // initiator and ignore their offer (they'll switch to responder when
-      // they see ours). If they have a LOWER peerId, WE answer.
-      if (!lower(o.fromPeerId, myPidStr)) {
-        log('direct-offer-ignored', 'higher-or-equal-peer-id');
-        return;
-      }
-      log('direct-offer-accepted', 'remote-peer-lower');
+    session = buildSession(true);
+    swarm.onOffer = async o => {
+      if (dropped || negotiating || !(o.fromPeerId < ownId)) return;
+      // Verify before replacing the local offer. The old channel's late
+      // close event must not tear down the new responder.
       try {
-        // Swap out the initiator session for a responder one.
-        try { session && session.close && session.close(); } catch {}
-        session = buildSession('responder');
-        // p2p-session is expected to expose acceptOffer → returns answer SDP.
-        // We pass the PSK-bound SDP verbatim; p2p-session.js owns the MAC
-        // verify (it has the psk in its constructor).
-        const answer = await session.acceptOffer(o.sdp, { fromPeerId: o.fromPeerId, offerId: o.offerId });
-        if (answer && typeof answer === 'string') {
-          swarm.sendAnswer(o.viaTracker, o.fromPeerId, o.offerId, answer);
+        if (!(await session.verifySdp(o.sdp)).ok || dropped || negotiating) return;
+        negotiating = true;
+        clearInterval(timer);
+        const prev = session;
+        session = buildSession(false);
+        prev.close();
+        const answer = await session.createAnswer(o.sdp);
+        if (!dropped && !swarm.sendAnswer(o.viaTracker, o.fromPeerId, o.offerId, answer)) {
+          teardown('direct-answer-failed');
         }
-        handle._emitPhase('paired');
       } catch (e) {
-        log('direct-accept-offer-failed', e && e.message);
+        log('direct-accept-offer-failed', e.message);
+        if (negotiating) teardown('direct-accept-offer-failed');
       }
     };
-
-    swarm.onAnswer = async (a) => {
-      if (paired) return;
-      if (a.offerId !== myOfferId) return;
+    swarm.onAnswer = async a => {
+      if (dropped || negotiating || a.offerId !== myOfferId) return;
       try {
-        await session.acceptAnswer(a.sdp, { fromPeerId: a.fromPeerId });
-        handle._emitPhase('paired');
+        if (!(await session.verifySdp(a.sdp)).ok || dropped || negotiating) return;
+        negotiating = true;
+        clearInterval(timer);
+        await session.acceptAnswer(a.sdp);
       } catch (e) {
-        log('direct-accept-answer-failed', e && e.message);
+        log('direct-accept-answer-failed', e.message);
+        if (negotiating) teardown('direct-accept-answer-failed');
       }
     };
-
-    swarm.start();
-
-    // 5. Announce our offer. p2p-session must expose createOffer() → SDP string
-    //    and a unique 20-byte offer id (we generate it here; either side is fine).
-    try {
-      const offerSdp = await session.createOffer();
-      const offerIdBytes = randBytes(20);
-      myOfferId = '';
-      for (let i = 0; i < offerIdBytes.length; i++) myOfferId += String.fromCharCode(offerIdBytes[i]);
-      swarm.announceOffer(offerIdBytes, offerSdp);
-    } catch (e) {
-      log('direct-create-offer-failed', e && e.message);
-      teardown('direct-create-offer-failed');
-      throw e;
-    }
-
-    // 6. AbortSignal wiring.
-    if (opts && opts.signal) {
-      if (opts.signal.aborted) { teardown('aborted'); }
-      else opts.signal.addEventListener('abort', () => teardown('aborted'), { once: true });
-    }
-
-    handle.send = (msg) => {
-      if (dropped || !session) return;
-      let s;
-      try { s = JSON.stringify(msg); } catch { return; }
-      handle._metrics.bytesOut += s.length;
-      try { session.send(s); } catch (e) { log('direct-send-failed', e && e.message); }
+    handle.send = async msg => {
+      if (dropped || handle._phase !== 'ready') throw new Error('direct-not-ready');
+      const text = JSON.stringify(msg);
+      await session.send(text);
+      handle._metrics.bytesOut += text.length;
     };
     handle.close = () => teardown('explicit-close');
+    if (opts.signal?.aborted) { teardown('aborted'); return handle; }
+    opts.signal?.addEventListener('abort', () => teardown('aborted'), {once: true});
 
+    // Attach listeners before launching discovery. Repeat the same signed
+    // offer for trackers opening late and peers arriving after us.
+    setTimeout(async () => {
+      if (dropped) return;
+      try {
+        swarm.start();
+        const sdp = await session.createOffer();
+        if (negotiating || dropped) return;
+        const announce = () => swarm.announceOffer(offerId, sdp);
+        announce();
+        timer = setInterval(announce, 4500);
+      } catch {
+        if (!negotiating) teardown('direct-create-offer-failed');
+      }
+    }, 0);
     return handle;
   }
 
-  // ───────────────────────────────────────────────────────────────────────────
   // Mode 3: LAN-Local (MultipeerConnectivity via Nee2PBridge).
   //
   // Discovery payload = first 16 hex chars of md5(phrase). Two peers running

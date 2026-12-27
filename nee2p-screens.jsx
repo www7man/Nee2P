@@ -21,16 +21,8 @@ const md5 = window.md5;
 function WelcomeScreen({ palette, onCreate, onJoin, onInfo,
                          savedRooms, onRestoreSaved,
                          connMode = 'relay', onChangeMode }) {
-  const p = usePalette(palette);
   const [lang] = window.Nee2Pi18n.useLang();
   const t = window.Nee2Pi18n.t;
-
-  const phrases = t('welcome.phrases');
-  const [phraseIdx, setPhraseIdx] = React.useState(0);
-  React.useEffect(() => {
-    const id = setInterval(() => setPhraseIdx(i => (i + 1) % phrases.length), 2600);
-    return () => clearInterval(id);
-  }, []);
 
   const [showCloneModal, setShowCloneModal] = React.useState(false);
   const [showModeSheet, setShowModeSheet] = React.useState(false);
@@ -49,141 +41,92 @@ function WelcomeScreen({ palette, onCreate, onJoin, onInfo,
   // statically because nee2p-app.jsx loads AFTER this file.
   const savedRoomsList = Array.isArray(savedRooms) ? savedRooms : [];
 
+  const modalOpen = showCloneModal || showModeSheet || showFastFile || showFastNote;
+  React.useEffect(() => {
+    if (!modalOpen) return;
+    const opener = document.activeElement;
+    const close = e => {
+      if (e.key !== 'Escape') return;
+      setShowCloneModal(false); setShowModeSheet(false);
+      setShowFastFile(false); setShowFastNote(false);
+    };
+    document.addEventListener('keydown', close);
+    return () => {
+      document.removeEventListener('keydown', close);
+      if (opener && opener.isConnected) opener.focus({ preventScroll: true });
+    };
+  }, [modalOpen]);
+
   return (
-    <div style={{ height: '100%', display: 'flex', flexDirection: 'column',
-      padding: 'max(20px, calc(env(safe-area-inset-top, 0px) + 8px)) 22px 22px',
-      position: 'relative' }}>
-
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-        animation: 'welcome-rise 0.7s ease both' }}>
-        <Logo size={11} palette={palette} />
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <ModePill currentMode={connMode} onClick={() => setShowModeSheet(true)} />
-          <LangToggle />
-        </div>
-      </div>
-
-      <div style={{ flex: 1, display: 'flex', flexDirection: 'column',
-        justifyContent: 'center', alignItems: 'center', position: 'relative' }}>
-
-        <div style={{ animation: 'welcome-rise 0.9s 0.1s ease both' }}>
-          <ConnectOrb palette={palette} size={168} />
-        </div>
-
-        <h1 style={{
-          margin: '14px 0 0',
-          fontFamily: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
-          fontStyle: 'normal',
-          fontWeight: 200, fontSize: 42, lineHeight: 0.92, letterSpacing: -1.5,
-          textAlign: 'center', color: 'var(--tx-100)', whiteSpace: 'nowrap',
-          animation: 'welcome-rise 0.9s 0.25s ease both',
-        }}>
-          {t('welcome.tagline')}
-        </h1>
-
-        <div style={{
-          marginTop: 10, height: 14, display: 'flex',
-          alignItems: 'center', justifyContent: 'center', gap: 10,
-          fontSize: 10.5, fontWeight: 500, color: 'var(--tx-60)',
-          letterSpacing: 2.4, textTransform: 'uppercase', whiteSpace: 'nowrap',
-          animation: 'welcome-rise 0.9s 0.4s ease both',
-        }}>
-          <span style={{ width: 16, height: 1, background: 'var(--tx-25)' }} />
-          <span key={phraseIdx} style={{
-            animation: 'glyph-cycle 2.6s ease-in-out both',
-            minWidth: 110, textAlign: 'center',
-          }}>{phrases[phraseIdx]}</span>
-          <span style={{ width: 16, height: 1, background: 'var(--tx-25)' }} />
-        </div>
-
-        <p style={{
-          margin: '14px 0 0', fontSize: 13, color: 'var(--tx-60)',
-          textAlign: 'center', maxWidth: 300, lineHeight: 1.55, letterSpacing: -0.05,
-          fontWeight: 300,
-          animation: 'welcome-rise 0.9s 0.55s ease both',
-        }}>
-          {t('welcome.desc')}
-        </p>
-
-        {/* open-source badge — opens clone modal */}
-        <button onClick={() => setShowCloneModal(true)}
-          style={{
-            marginTop: 12, cursor: 'pointer', border: 'none', background: 'none', padding: 0,
-            display: 'inline-flex', alignItems: 'center', gap: 7,
-            padding: '6px 14px', borderRadius: 9999,
-            background: 'rgba(255,255,255,0.04)',
-            boxShadow: 'inset 0 0 0 0.5px rgba(255,255,255,0.1)',
-            animation: 'welcome-rise 0.9s 0.65s ease both',
-          }}>
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none">
-            <path d="M12 2C6.48 2 2 6.48 2 12c0 4.42 2.87 8.17 6.84 9.49.5.09.68-.22.68-.48v-1.7C6.73 19.91 6.14 18 6.14 18c-.46-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.61.07-.61 1 .07 1.53 1.03 1.53 1.03.89 1.52 2.34 1.08 2.91.83.09-.65.35-1.08.63-1.33-2.22-.25-4.56-1.11-4.56-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.64 0 0 .84-.27 2.75 1.02A9.58 9.58 0 0 1 12 7.8c.85 0 1.71.11 2.51.33 1.91-1.29 2.75-1.02 2.75-1.02.55 1.37.2 2.39.1 2.64.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.69-4.57 4.94.36.31.68.92.68 1.85v2.74c0 .27.18.58.69.48A10.01 10.01 0 0 0 22 12c0-5.52-4.48-10-10-10z" fill="rgba(255,255,255,0.5)"/>
-          </svg>
-          <span style={{
-            fontSize: 10.5, fontWeight: 600, letterSpacing: 0.4,
-            color: 'rgba(255,255,255,0.55)', textTransform: 'uppercase',
-          }}>{t('welcome.opensource')}{typeof window.NEE2P_VERSION !== 'undefined' ? ` v${window.NEE2P_VERSION}` : ''}</span>
-          <Icon.Arrow size={10} color="rgba(255,255,255,0.35)" />
-        </button>
-      </div>
-
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 9,
-        animation: 'welcome-rise 0.9s 0.7s ease both' }}>
-        <GlassButton primary palette={palette} onClick={onCreate}
-          icon={<Icon.Plus size={18} color={p.text} />}
-          style={{ height: 54, borderRadius: 18 }}>
-          {t('welcome.create')}
-        </GlassButton>
-        <GlassButton palette={palette} onClick={onJoin}
-          icon={<Icon.Key size={16} color="rgba(255,255,255,0.85)" />}
-          style={{ height: 54, borderRadius: 18 }}>
-          {t('welcome.join')}
-        </GlassButton>
-        <div style={{ display: 'flex', gap: 9 }}>
-          <GlassButton palette={palette} onClick={() => setShowFastFile(true)}
-            icon={<Icon.Bolt size={16} color="rgba(255,255,255,0.85)" />}
-            style={{ height: 54, borderRadius: 18, width: '50%', fontSize: 14 }}>
-            {t('welcome.fastfile')}
-          </GlassButton>
-          <GlassButton palette={palette} onClick={() => setShowFastNote(true)}
-            icon={<Icon.Lock size={16} color="rgba(255,255,255,0.85)" />}
-            style={{ height: 54, borderRadius: 18, flex: 1, fontSize: 14 }}>
-            {t('welcome.fastnote')}
-          </GlassButton>
-        </div>
-        <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
-          {[
-            { icon: <Icon.Shield size={12} color="var(--tx-60)" />, label: t('welcome.security'), href: 'trust.html' },
-            { icon: <Icon.Bolt   size={12} color="var(--tx-60)" />, label: t('welcome.updates'),  href: 'updates.html' },
-          ].map(({ icon, label, href }) => (
-            <a key={href} href={href} style={{
-              flex: 1, height: 44, cursor: 'pointer',
-              borderRadius: 12, background: 'transparent',
-              textDecoration: 'none',
-              display: 'flex', alignItems: 'center', justifyContent: 'center',
-              gap: 6,
-              fontSize: 12, fontWeight: 500, color: 'var(--tx-60)', letterSpacing: 0.2,
-              fontFamily: 'inherit',
-            }}>
-              {icon}
-              <span>{label}</span>
-              <Icon.Arrow size={11} color="var(--tx-60)" />
-            </a>
-          ))}
-        </div>
-
-        <div style={{
-          marginTop: 2, display: 'flex', alignItems: 'center', justifyContent: 'center',
-          gap: 7, fontSize: 9, fontWeight: 500, color: 'var(--tx-40)',
-          letterSpacing: 1.5, textTransform: 'uppercase',
-          fontFamily: "var(--ff-mono)",
-        }}>
-          <span>X25519</span>
-          <span style={{ width: 2.5, height: 2.5, borderRadius: '50%', background: 'var(--tx-25)' }} />
-          <span>ML-KEM-768</span>
-          <span style={{ width: 2.5, height: 2.5, borderRadius: '50%', background: 'var(--tx-25)' }} />
-          <span>AES-256-GCM</span>
-          <span style={{ width: 2.5, height: 2.5, borderRadius: '50%', background: 'var(--tx-25)' }} />
-          <span>Argon2id</span>
+    <div className="home">
+      <div className="home-scroll" inert={modalOpen ? '' : undefined}>
+        <div className="home-inner">
+          <header className="home-top">
+            <div className="brand">
+              <svg width="34" height="34" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+                <circle cx="18" cy="18" r="11.4" fill="#a3b5ff" />
+                <ellipse cx="18" cy="18" rx="18" ry="6" transform="rotate(-34 18 18)" stroke="#0b1023" strokeWidth="4" />
+                <ellipse cx="18" cy="18" rx="18" ry="6" transform="rotate(-34 18 18)" stroke="#b9c7ff" strokeWidth="1.6" />
+                <circle cx="27" cy="5.5" r="3" fill="#8ff1d6" stroke="#0b1023" strokeWidth="1.5" />
+              </svg>
+              <Logo size={11} palette={palette} />
+            </div>
+            <div className="home-options">
+              <ModePill currentMode={connMode} onClick={() => setShowModeSheet(true)} />
+              <LangToggle />
+            </div>
+          </header>
+          <main className="home-main">
+            <ConnectOrb />
+            <div className="home-actions">
+              <div className="secure-mark">
+                <Icon.Shield size={16} color="currentColor" />{t('welcome.encrypted')}
+              </div>
+              <h1>{t('welcome.home')}</h1>
+              <p>{t(connMode === 'direct' ? 'welcome.direct' : 'welcome.subtitle')}</p>
+              <button className="home-action primary" onClick={onCreate}>
+                <Icon.Plus size={20} color="currentColor" />
+                <span>{t('welcome.create')}</span><Icon.Arrow size={16} color="currentColor" />
+              </button>
+              <button className="home-action" onClick={onJoin}>
+                <Icon.Key size={19} color="currentColor" />
+                <span>{t('welcome.join')}</span><Icon.Arrow size={16} color="currentColor" />
+              </button>
+              <div className="utilities">
+                <button onClick={() => setShowFastFile(true)}>
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h2v3h-2zM20 14h1v2M20 20h1v1h-1M14 21h2" />
+                  </svg>
+                  <span>{t('welcome.fastfile')}</span><small>{t('welcome.file_hint')}</small>
+                </button>
+                <button onClick={() => setShowFastNote(true)}>
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M14 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v9l-7 7zM14 21v-5a2 2 0 0 1 2-2h5M7 8h10M7 12h4"/>
+                  </svg>
+                  <span>{t('welcome.fastnote')}</span><small>{t('welcome.note_hint')}</small>
+                </button>
+              </div>
+              {!!savedRoomsList.length && onRestoreSaved && connMode === 'relay' && (
+                <div className="saved-rooms">
+                  <small>{t('welcome.saved')}</small>
+                  {savedRoomsList.map(r => <button key={r.roomId} onClick={() => onRestoreSaved(r.roomId)}>
+                    {window.Nee2PSlotUtil.friendlyName(r.roomId, window.Nee2PSlotUtil.coerceSlot(r.slot))}
+                    <Icon.Arrow size={14} color="currentColor" />
+                  </button>)}
+                </div>
+              )}
+            </div>
+          </main>
+          <footer className="home-footer">
+            <button onClick={() => setShowCloneModal(true)}>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M7 7l-5 5 5 5M17 7l5 5-5 5M14 4l-4 16" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"/>
+              </svg>
+              {t('welcome.opensource')} <span>v{window.NEE2P_VERSION}</span>
+            </button>
+            <a href="trust.html">{t('welcome.security')}</a>
+            <a href="updates.html">{t('welcome.updates')}</a>
+          </footer>
         </div>
       </div>
 
@@ -198,7 +141,7 @@ function WelcomeScreen({ palette, onCreate, onJoin, onInfo,
         }}>
           <div onClick={e => e.stopPropagation()} style={{
             width: '100%', maxWidth: 440,
-            background: '#0f0f15',
+            background: 'var(--sheet)',
             boxShadow: 'inset 0 0 0 0.5px rgba(255,255,255,0.1), 0 32px 80px rgba(0,0,0,0.7)',
             borderRadius: 22,
             padding: '20px 18px 22px',
@@ -261,19 +204,19 @@ function WelcomeScreen({ palette, onCreate, onJoin, onInfo,
                 mac: [
                   { id: 1, label: t('clone.step.clone'),    cmd: 'git clone https://github.com/www7man/Nee2P.git', copy: true },
                   { id: 2, label: t('clone.step.install'), cmd: 'cd Nee2P && npm install',                       copy: true },
-                  { id: 3, label: t('clone.step.run'),     cmd: 'node server.js',                                copy: true },
+                  { id: 3, label: t('clone.step.run'),     cmd: 'HOST=127.0.0.1 node server.js',                                copy: true },
                   { id: 4, label: t('clone.step.open'),    cmd: 'http://localhost:8787/',                        copy: false, isUrl: true },
                 ],
                 linux: [
                   { id: 1, label: t('clone.step.clone'),   cmd: 'git clone https://github.com/www7man/Nee2P.git', copy: true },
                   { id: 2, label: t('clone.step.install'), cmd: 'cd Nee2P && npm install',                       copy: true },
-                  { id: 3, label: t('clone.step.run'),     cmd: 'node server.js',                                copy: true },
+                  { id: 3, label: t('clone.step.run'),     cmd: 'HOST=127.0.0.1 node server.js',                                copy: true },
                   { id: 4, label: t('clone.step.open'),    cmd: 'http://localhost:8787/',                        copy: false, isUrl: true },
                 ],
                 win: [
                   { id: 1, label: t('clone.step.clone'),   cmd: 'git clone https://github.com/www7man/Nee2P.git', copy: true },
                   { id: 2, label: t('clone.step.install'), cmd: 'cd Nee2P; npm install',                         copy: true },
-                  { id: 3, label: t('clone.step.run'),     cmd: 'node server.js',                                copy: true },
+                  { id: 3, label: t('clone.step.run'),     cmd: "$env:HOST='127.0.0.1'; node server.js",                                copy: true },
                   { id: 4, label: t('clone.step.open'),    cmd: 'http://localhost:8787/',                        copy: false, isUrl: true },
                 ],
                 docker: [
@@ -387,10 +330,7 @@ function WelcomeScreen({ palette, onCreate, onJoin, onInfo,
       />
 
       {/* ── FastNote create / open ── */}
-      <FastNoteScreen
-        open={showFastNote}
-        onClose={() => setShowFastNote(false)}
-      />
+      {showFastNote && <FastNoteScreen onClose={() => setShowFastNote(false)} />}
     </div>
   );
 }
@@ -437,7 +377,7 @@ function FastFileScreen({ open, onClose }) {
       animation: 'fade-up 0.2s ease',
     }}>
       <div onClick={(e) => e.stopPropagation()} style={{
-        width: '100%', maxWidth: 440, background: '#0f0f15',
+        width: '100%', maxWidth: 440, background: 'var(--sheet)',
         boxShadow: 'inset 0 0 0 0.5px rgba(255,255,255,0.1), 0 32px 80px rgba(0,0,0,0.7)',
         borderRadius: 22,
         padding: '20px 18px 22px',
@@ -527,7 +467,7 @@ function FastFileScreen({ open, onClose }) {
 // enforced server-side (burn-on-open / N opens / TTL) and everything lives
 // in RAM: a server restart wipes all notes forever. No database, no logs of
 // note bodies, no recoverable code.
-function FastNoteScreen({ open, onClose }) {
+function FastNoteScreen({ onClose }) {
   const t = window.Nee2Pi18n.t;
   const [stage, setStage] = React.useState('choose'); // choose | create | created | open | result
   const [expiryMode, setExpiryMode] = React.useState('burn'); // burn | opens | time
@@ -542,21 +482,25 @@ function FastNoteScreen({ open, onClose }) {
   const [result, setResult] = React.useState(null); // {text, burned, opensLeft}
   const [copied, setCopied] = React.useState(false);
 
-  if (!open) return null;
+  const [expires, setExpires] = React.useState(null);
+  const request = React.useRef(null);
+  React.useEffect(() => () => request.current?.abort(), []);
 
   const basePath = location.pathname.replace(/[^/]*$/, '');
   const C = window.Nee2PCrypto;
 
-  // High-entropy opening code: 12 chars from an unambiguous alphabet
-  // (~62 bits). Formatted XXXX-XXXX-XXXX for readability.
+  // Draw uniformly from the alphabet, discarding the unused byte range.
   const genCode = () => {
     const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
-    const rnd = crypto.getRandomValues(new Uint8Array(12));
     let out = '';
-    for (let i = 0; i < 12; i++) {
-      out += alphabet[rnd[i] % alphabet.length];
-      if (i % 4 === 3 && i !== 11) out += '-';
+    while (out.length < 16) {
+      for (const b of crypto.getRandomValues(new Uint8Array(24))) {
+        if (b >= 256 - 256 % alphabet.length) continue;
+        out += alphabet[b % alphabet.length];
+        if (out.length === 16) break;
+      }
     }
+    out = out.match(/.{4}/g).join('-');
     setCode(out);
     setErr('');
   };
@@ -568,6 +512,15 @@ function FastNoteScreen({ open, onClose }) {
     const nc = normCode(code);
     if (!nc || nc.length < 6) { setErr(t('fastnote.err.code')); return; }
     if (!text.trim()) { setErr(t('fastnote.err.text')); return; }
+    const ttl = Number(timeValue) * (timeUnit === 'hours' ? 3600000 : 60000);
+    if (expiryMode === 'time' && (!Number.isInteger(Number(timeValue)) || ttl < 60000 || ttl > 48 * 3600000)) {
+      setErr(t('fastnote.range')); return;
+    }
+    if (expiryMode === 'opens' && (!Number.isInteger(Number(opensCount)) || +opensCount < 1 || +opensCount > 100)) {
+      setErr(t('fastnote.count')); return;
+    }
+    if (new TextEncoder().encode(text).length > 49152 - 16) { setErr(t('fastnote.large')); return; }
+    request.current = new AbortController();
     setBusy(true);
     try {
       const keyObj = await C.deriveKey('fastnote.v1:' + nc);
@@ -575,17 +528,20 @@ function FastNoteScreen({ open, onClose }) {
       const id = await C.sha256Hex('fastnote.id.v1:' + nc);
       const payload = { id, iv, ct };
       if (expiryMode === 'burn')       payload.burnOnOpen = true;
-      else if (expiryMode === 'opens') payload.maxOpens = Math.max(1, Math.min(100, parseInt(opensCount, 10) || 1));
-      else                             payload.ttlMs = Math.max(60, parseInt(timeValue, 10) || 60) * (timeUnit === 'hours' ? 3600000 : 60000);
+      else if (expiryMode === 'opens') payload.maxOpens = Number(opensCount);
+      else payload.ttlMs = ttl;
       const r = await fetch(basePath + 'r/note/put', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        signal: request.current.signal, method: 'PUT', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
       const out = await r.json().catch(() => ({}));
-      if (!r.ok || !out.ok) throw new Error(out.reason || 'put-failed');
+      if (r.status === 409) { setErr(t('fastnote.conflict')); return; }
+      if (!r.ok || !out.ok) throw new Error('put-failed');
+      setText('');
+      setExpires(new Date(out.expiresAt).toLocaleString(window.Nee2Pi18n.getLang()));
       setStage('created');
     } catch (e) {
-      setErr(t('fastnote.err.net') + (e && e.message ? ' (' + e.message + ')' : ''));
+      setErr(t('fastnote.err.net'));
     } finally {
       setBusy(false);
     }
@@ -595,11 +551,12 @@ function FastNoteScreen({ open, onClose }) {
     setErr('');
     const nc = normCode(openCode);
     if (!nc) { setErr(t('fastnote.err.code')); return; }
+    request.current = new AbortController();
     setBusy(true);
     try {
       const id = await C.sha256Hex('fastnote.id.v1:' + nc);
       const r = await fetch(basePath + 'r/note/get', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        signal: request.current.signal, method: 'PUT', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id }),
       });
       const out = await r.json().catch(() => ({}));
@@ -615,6 +572,7 @@ function FastNoteScreen({ open, onClose }) {
         setErr(t('fastnote.badcode'));
         return;
       }
+      setOpenCode('');
       setResult({ text: plain, burned: !!out.burned, opensLeft: out.opensLeft });
       setStage('result');
     } catch {
@@ -635,8 +593,8 @@ function FastNoteScreen({ open, onClose }) {
     outline: 'none', letterSpacing: 0.2,
   };
   const labelStyle = {
-    display: 'block', fontSize: 9.5, fontWeight: 600, letterSpacing: 1.2,
-    textTransform: 'uppercase', color: 'rgba(255,255,255,0.35)',
+    display: 'block', fontSize: 11, fontWeight: 600, letterSpacing: 1.2,
+    textTransform: 'uppercase', color: 'rgba(255,255,255,0.7)',
     fontFamily: 'var(--ff-mono)', marginBottom: 6,
   };
   const primaryBtn = {
@@ -645,16 +603,16 @@ function FastNoteScreen({ open, onClose }) {
     fontFamily: 'inherit', letterSpacing: 0.2, transition: 'background 0.15s',
   };
   const segBtn = (active) => ({
-    flex: 1, padding: '8px 4px', borderRadius: 9, border: 'none', cursor: 'pointer',
+    flex: 1, padding: '9px 4px', minHeight: 42, borderRadius: 9, border: 'none', cursor: 'pointer',
     fontSize: 11, fontWeight: 600, fontFamily: 'inherit', letterSpacing: 0.1,
     background: active ? 'rgba(255,255,255,0.1)' : 'rgba(255,255,255,0.04)',
     boxShadow: active ? 'inset 0 0 0 0.5px rgba(255,255,255,0.2)' : 'inset 0 0 0 0.5px rgba(255,255,255,0.07)',
-    color: active ? 'rgba(255,255,255,0.9)' : 'rgba(255,255,255,0.4)',
+    color: active ? 'rgba(255,255,255,0.9)' : '#b5c2dd',
     transition: 'background 0.15s, color 0.15s',
   });
 
   return (
-    <div onClick={onClose} style={{
+    <div className="note-layer" onClick={onClose} style={{
       position: 'fixed', inset: 0, zIndex: 2000,
       background: 'rgba(0,0,0,0.6)',
       backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)',
@@ -663,8 +621,8 @@ function FastNoteScreen({ open, onClose }) {
       paddingBottom: 'max(20px, env(safe-area-inset-bottom, 0px))',
       animation: 'fade-up 0.2s ease',
     }}>
-      <div onClick={(e) => e.stopPropagation()} style={{
-        width: '100%', maxWidth: 440, background: '#0f0f15',
+      <div className="note-sheet" role="dialog" aria-modal="true" aria-label={t('fastnote.title')} onClick={(e) => e.stopPropagation()} style={{
+        width: '100%', maxWidth: 468, background: 'var(--sheet)',
         boxShadow: 'inset 0 0 0 0.5px rgba(255,255,255,0.1), 0 32px 80px rgba(0,0,0,0.7)',
         borderRadius: 22,
         padding: '20px 18px 22px',
@@ -674,20 +632,20 @@ function FastNoteScreen({ open, onClose }) {
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Icon.Lock size={15} color="rgba(255,255,255,0.7)" />
-            <span style={{ fontSize: 15, fontWeight: 600, color: 'rgba(255,255,255,0.9)', letterSpacing: -0.3 }}>
+            <span style={{ fontSize: 18, fontWeight: 600, color: 'rgba(255,255,255,0.9)', letterSpacing: -0.3 }}>
               {t('fastnote.title')}
             </span>
           </div>
-          <button onClick={onClose} style={{
+          <button autoFocus aria-label={t('common.close')} onClick={onClose} style={{
             background: 'none', border: 'none', cursor: 'pointer',
-            color: 'rgba(255,255,255,0.3)', fontSize: 18, lineHeight: 1, padding: '2px 6px',
+            color: '#b5c2dd', fontSize: 18, lineHeight: 1, height: 36, width: 36,
           }}>✕</button>
         </div>
 
         {/* ── choose: создать или открыть? ── */}
         {stage === 'choose' && (<div>
-          <p style={{ margin: '0 0 14px', fontSize: 12.5, fontWeight: 300,
-            color: 'rgba(255,255,255,0.45)', lineHeight: 1.55, letterSpacing: -0.05 }}>
+          <p style={{ margin: '0 0 14px', fontSize: 14, fontWeight: 400,
+            color: '#b5c2dd', lineHeight: 1.55, letterSpacing: -0.05 }}>
             {t('fastnote.choose')}
           </p>
           {[
@@ -712,7 +670,7 @@ function FastNoteScreen({ open, onClose }) {
               }}>{icon}</div>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontSize: 14, fontWeight: 600, color: 'rgba(255,255,255,0.9)', marginBottom: 2, letterSpacing: -0.2 }}>{label}</div>
-                <div style={{ fontSize: 11.5, fontWeight: 300, color: 'rgba(255,255,255,0.4)', lineHeight: 1.4 }}>{desc}</div>
+                <div style={{ fontSize: 13, fontWeight: 400, color: '#b5c2dd', lineHeight: 1.4 }}>{desc}</div>
               </div>
               <Icon.Arrow size={13} color="rgba(255,255,255,0.35)" />
             </button>
@@ -722,14 +680,14 @@ function FastNoteScreen({ open, onClose }) {
             padding: '9px 11px', borderRadius: 10, background: 'rgba(255,255,255,0.03)',
           }}>
             <span style={{ fontSize: 12, lineHeight: 1.4, flexShrink: 0 }}>🔒</span>
-            <span style={{ fontSize: 11, fontWeight: 300, color: 'rgba(255,255,255,0.45)', lineHeight: 1.5 }}>{t('fastnote.desc')}</span>
+            <span style={{ fontSize: 13, fontWeight: 400, color: '#b5c2dd', lineHeight: 1.5 }}>{t('fastnote.desc')}</span>
           </div>
           <div style={{
             marginTop: 8, display: 'flex', gap: 8, alignItems: 'flex-start',
             padding: '9px 11px', borderRadius: 10, background: 'rgba(232,180,90,0.08)',
           }}>
             <span style={{ fontSize: 12, lineHeight: 1.4, flexShrink: 0 }}>⚠️</span>
-            <span style={{ fontSize: 10.5, fontWeight: 400, color: 'rgba(232,200,150,0.8)', lineHeight: 1.5, letterSpacing: -0.02 }}>{t('fastnote.ram')}</span>
+            <span style={{ fontSize: 12.5, fontWeight: 400, color: 'rgba(232,200,150,0.8)', lineHeight: 1.5, letterSpacing: -0.02 }}>{t('fastnote.ram')}</span>
           </div>
         </div>)}
 
@@ -749,7 +707,7 @@ function FastNoteScreen({ open, onClose }) {
           {expiryMode === 'time' && (<div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
             <div style={{ flex: 1 }}>
               <label style={labelStyle}>{t('fastnote.time_value')}</label>
-              <input type="number" min="1" value={timeValue}
+              <input type="number" min="1" max={timeUnit === 'hours' ? 48 : 2880} value={timeValue}
                 onChange={(e) => setTimeValue(e.target.value)} style={inputStyle} />
             </div>
             <div style={{ width: 120 }}>
@@ -763,10 +721,10 @@ function FastNoteScreen({ open, onClose }) {
 
           <label style={labelStyle}>{t('fastnote.code')}</label>
           <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
-            <input value={code} onChange={(e) => setCode(e.target.value.toUpperCase())}
-              placeholder="XXXX-XXXX-XXXX" spellCheck="false" autoCapitalize="characters"
+            <input autoComplete="off" disabled={busy} value={code} onChange={(e) => setCode(e.target.value.toUpperCase())}
+              placeholder="XXXX-XXXX-XXXX-XXXX" spellCheck="false" autoCapitalize="characters"
               style={{ ...inputStyle, flex: 1, fontFamily: 'var(--ff-mono)', letterSpacing: 1.5 }} />
-            <button onClick={genCode} style={{
+            <button aria-label={t('created.step1.random')} disabled={busy} onClick={genCode} style={{
               flexShrink: 0, padding: '0 12px', borderRadius: 10, border: 'none', cursor: 'pointer',
               background: 'rgba(255,255,255,0.05)', boxShadow: 'inset 0 0 0 0.5px rgba(255,255,255,0.1)',
               color: 'rgba(255,255,255,0.55)', fontSize: 11, fontWeight: 600, fontFamily: 'inherit',
@@ -774,14 +732,14 @@ function FastNoteScreen({ open, onClose }) {
           </div>
 
           <label style={labelStyle}>{t('fastnote.text')}</label>
-          <textarea value={text} onChange={(e) => setText(e.target.value)}
+          <textarea autoComplete="off" spellCheck={false} disabled={busy} value={text} onChange={(e) => setText(e.target.value)}
             placeholder={t('fastnote.text.ph')} rows={5}
             style={{ ...inputStyle, resize: 'vertical', minHeight: 90, lineHeight: 1.5 }} />
 
-          {err && <div style={{ marginTop: 8, fontSize: 11.5, color: '#e88a8a', lineHeight: 1.5 }}>{err}</div>}
+          {err && <div role="alert" style={{ marginTop: 8, fontSize: 13, color: '#e88a8a', lineHeight: 1.5 }}>{err}</div>}
 
           <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-            <button onClick={() => { setStage('choose'); setErr(''); }} style={{
+            <button disabled={busy} onClick={() => { setStage('choose'); setErr(''); setCode(''); setOpenCode(''); setText(''); }} style={{
               ...primaryBtn, background: 'rgba(255,255,255,0.05)', color: 'rgba(255,255,255,0.5)',
             }}>{t('fastnote.back')}</button>
             <button onClick={createNote} disabled={busy} style={primaryBtn}>{t('fastnote.create.btn')}</button>
@@ -808,22 +766,23 @@ function FastNoteScreen({ open, onClose }) {
             padding: '9px 11px', borderRadius: 10, background: 'rgba(232,180,90,0.08)',
           }}>
             <span style={{ fontSize: 12, lineHeight: 1.4, flexShrink: 0 }}>⚠️</span>
-            <span style={{ fontSize: 10.5, fontWeight: 400, color: 'rgba(232,200,150,0.8)', lineHeight: 1.5, letterSpacing: -0.02 }}>
+            <span style={{ fontSize: 12.5, fontWeight: 400, color: 'rgba(232,200,150,0.8)', lineHeight: 1.5, letterSpacing: -0.02 }}>
               {t('fastnote.created.warn')}
             </span>
           </div>
+          <p className="note-expiry">{t('fastnote.until')} {expires}</p>
           <button onClick={onClose} style={{ ...primaryBtn, marginTop: 12 }}>{t('fastnote.done')}</button>
         </div>)}
 
         {/* ── open form ── */}
         {stage === 'open' && (<div>
           <label style={labelStyle}>{t('fastnote.code')}</label>
-          <input value={openCode} onChange={(e) => setOpenCode(e.target.value.toUpperCase())}
+          <input autoComplete="off" disabled={busy} value={openCode} onChange={(e) => setOpenCode(e.target.value.toUpperCase())}
             placeholder={t('fastnote.open.code.ph')} spellCheck="false" autoCapitalize="characters"
             style={{ ...inputStyle, fontFamily: 'var(--ff-mono)', letterSpacing: 1.5 }} />
-          {err && <div style={{ marginTop: 8, fontSize: 11.5, color: '#e88a8a', lineHeight: 1.5 }}>{err}</div>}
+          {err && <div role="alert" style={{ marginTop: 8, fontSize: 13, color: '#e88a8a', lineHeight: 1.5 }}>{err}</div>}
           <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-            <button onClick={() => { setStage('choose'); setErr(''); }} style={{
+            <button disabled={busy} onClick={() => { setStage('choose'); setErr(''); setCode(''); setOpenCode(''); setText(''); }} style={{
               ...primaryBtn, background: 'rgba(255,255,255,0.05)', color: 'rgba(255,255,255,0.5)',
             }}>{t('fastnote.back')}</button>
             <button onClick={openNote} disabled={busy} style={primaryBtn}>{t('fastnote.open.btn')}</button>
@@ -837,18 +796,18 @@ function FastNoteScreen({ open, onClose }) {
             padding: '9px 11px', borderRadius: 10, background: 'rgba(232,120,90,0.1)', marginBottom: 10,
           }}>
             <span style={{ fontSize: 12, lineHeight: 1.4, flexShrink: 0 }}>🔥</span>
-            <span style={{ fontSize: 10.5, fontWeight: 400, color: 'rgba(240,170,150,0.9)', lineHeight: 1.5 }}>
+            <span style={{ fontSize: 12.5, fontWeight: 400, color: 'rgba(240,170,150,0.9)', lineHeight: 1.5 }}>
               {t('fastnote.burned')}
             </span>
           </div>)}
           {typeof result.opensLeft === 'number' && result.opensLeft > 0 && (<div style={{
-            fontSize: 11, color: 'rgba(255,255,255,0.4)', marginBottom: 10, fontFamily: 'var(--ff-mono)',
+            fontSize: 11, color: '#b5c2dd', marginBottom: 10, fontFamily: 'var(--ff-mono)',
           }}>{t('fastnote.opensleft')}: {result.opensLeft}</div>)}
           <div style={{
             padding: '13px 14px', borderRadius: 12,
             background: 'rgba(255,255,255,0.04)', boxShadow: 'inset 0 0 0 0.5px rgba(255,255,255,0.09)',
             fontSize: 13.5, color: 'rgba(255,255,255,0.85)', lineHeight: 1.6,
-            whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontWeight: 300,
+            whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontWeight: 400,
             // The app shell disables text selection globally (user-select:
             // none in index.html) — the note body must stay selectable so
             // the reader can copy just a fragment of it.
@@ -862,93 +821,69 @@ function FastNoteScreen({ open, onClose }) {
 }
 
 // ─────────────────────────────────────────────────────────────
-function ConnectOrb({ palette = 'mono', size = 168 }) {
-  const p = usePalette(palette);
-  // marble orbit radius — keep marbles ~10px from glass edge so they read as
-  // ON the orb's surface, not floating inside empty glass
-  const R = size * 0.36;
-  const marble = size * 0.13;
-  const ringR = R;
-
+// Static, local vector art. No canvas fingerprint, network font or image request.
+function ConnectOrb() {
   return (
-    <div style={{ position: 'relative', width: size, height: size }}>
-      <div style={{
-        position: 'absolute', inset: -20, borderRadius: '50%',
-        background: `radial-gradient(circle, ${p.a}33, transparent 65%)`,
-        filter: 'blur(22px)', animation: 'pulse-dot 4.5s ease-in-out infinite',
-      }} />
-
-      <div style={{
-        position: 'absolute', inset: 0, borderRadius: '50%',
-        background: 'radial-gradient(circle at 30% 28%, rgba(255,255,255,0.22), rgba(255,255,255,0.04) 50%, rgba(0,0,0,0.35) 100%)',
-        backdropFilter: 'blur(20px)', WebkitBackdropFilter: 'blur(20px)',
-        boxShadow: 'inset 0 4px 28px rgba(255,255,255,0.16), inset 0 -14px 40px rgba(255,255,255,0.06), 0 26px 50px rgba(0,0,0,0.5), 0 0 0 0.5px rgba(255,255,255,0.18)',
-      }} />
-
-      <div style={{
-        position: 'absolute', top: size * 0.07, left: size * 0.13,
-        width: size * 0.38, height: size * 0.24,
-        borderRadius: '50%',
-        background: 'radial-gradient(ellipse, rgba(255,255,255,0.65), transparent 70%)',
-        transform: 'rotate(-25deg)', filter: 'blur(5px)',
-      }} />
-
-      {[0, 1, 2].map(i => (
-        <div key={i} style={{
-          position: 'absolute', top: '50%', left: '50%',
-          width: ringR * 2, height: ringR * 2, marginLeft: -ringR, marginTop: -ringR,
-          borderRadius: '50%',
-          border: '1px solid rgba(255,255,255,0.45)',
-          animation: `ring-expand 4.2s ease-out ${i * 1.4}s infinite`,
-          pointerEvents: 'none',
-        }} />
-      ))}
-
-      <div style={{
-        position: 'absolute', top: '50%', left: '50%',
-        width: 5, height: 5, marginLeft: -2.5, marginTop: -2.5,
-        borderRadius: '50%', background: '#fff',
-        boxShadow: '0 0 10px rgba(255,255,255,0.9)',
-        animation: 'pulse-dot 1.8s ease-in-out infinite',
-      }} />
-
-      <div style={{
-        position: 'absolute', inset: 0,
-        animation: 'svg-orbit 24s linear infinite',
-        transformOrigin: '50% 50%',
-      }}>
-        <div style={{
-          position: 'absolute', top: '50%', left: '50%',
-          width: R * 2 - 14, height: 1,
-          transform: 'translate(-50%, -50%)',
-          background: 'linear-gradient(90deg, transparent 0%, rgba(255,255,255,0.5) 50%, transparent 100%)',
-          boxShadow: '0 0 6px rgba(255,255,255,0.35)',
-        }} />
-
-        <div style={{
-          position: 'absolute', top: '50%', left: `calc(50% - ${R}px)`,
-          width: marble, height: marble,
-          marginTop: -marble / 2, marginLeft: -marble / 2,
-          borderRadius: '50%',
-          background: 'radial-gradient(circle at 35% 28%, #ffffff 0%, #ffffff 40%, #c8c8d0 100%)',
-          boxShadow: '0 6px 14px rgba(0,0,0,0.45), 0 0 18px rgba(255,255,255,0.25), inset 0 1px 1px rgba(255,255,255,0.9), inset 0 -2px 3px rgba(0,0,0,0.1)',
-        }} />
-
-        <div style={{
-          position: 'absolute', top: '50%', left: `calc(50% + ${R}px)`,
-          width: marble, height: marble,
-          marginTop: -marble / 2, marginLeft: -marble / 2,
-          borderRadius: '50%',
-          background: 'rgba(255,255,255,0.10)',
-          backdropFilter: 'blur(10px)', WebkitBackdropFilter: 'blur(10px)',
-          boxShadow: '0 6px 14px rgba(0,0,0,0.4), inset 0 1px 1px rgba(255,255,255,0.4), inset 0 -1px 1px rgba(0,0,0,0.15), 0 0 0 0.5px rgba(255,255,255,0.3)',
-        }} />
-      </div>
-    </div>
+    <svg className="orbit" viewBox="0 0 560 500" fill="none" aria-hidden="true">
+      <defs>
+        <radialGradient id="aura">
+          <stop stopColor="#6285ff" stopOpacity=".55"/><stop offset=".62" stopColor="#2c63c9" stopOpacity=".16"/>
+          <stop offset="1" stopColor="#2a4add" stopOpacity="0"/>
+        </radialGradient>
+        <radialGradient id="globe" cx=".28" cy=".17" r=".85">
+          <stop stopColor="#87edff"/><stop offset=".17" stopColor="#367cc7"/><stop offset=".52" stopColor="#101d42"/>
+          <stop offset=".82" stopColor="#101636"/><stop offset=".95" stopColor="#4546ae"/><stop offset="1" stopColor="#a1ceff"/>
+        </radialGradient>
+        <radialGradient id="glass" cx=".57" cy=".61" r=".61">
+          <stop offset=".68" stopColor="#79aaff" stopOpacity="0"/>
+          <stop offset=".94" stopColor="#9beeff" stopOpacity=".56"/><stop offset="1" stopColor="#efffff"/>
+        </radialGradient>
+        <linearGradient id="arc" x2=".9" y2=".5">
+          <stop stopColor="#72a5ff" stopOpacity=".15"/><stop offset=".5" stopColor="#c0e1ff"/><stop offset="1" stopColor="#6584ff" stopOpacity=".3"/>
+        </linearGradient>
+        <linearGradient id="latch" x2=".4" y2="1">
+          <stop stopColor="white"/><stop offset="1" stopColor="#cddfff"/>
+        </linearGradient>
+        <radialGradient id="moon" cx=".27" cy=".18" r=".85">
+          <stop stopColor="#fff"/><stop offset=".33" stopColor="#91f6f2"/><stop offset="1" stopColor="#2e85c4"/>
+        </radialGradient>
+        <filter id="shine" x="-100%" y="-100%" width="300%" height="300%"><feGaussianBlur stdDeviation="7"/></filter>
+      </defs>
+      <circle cx="280" cy="250" r="280" fill="url(#aura)"/>
+      <g stroke="#849bff" strokeWidth="1">
+        <circle cx="280" cy="250" r="222" opacity=".32" strokeDasharray="1 7"/>
+        <circle cx="280" cy="250" r="171" opacity=".16"/>
+        <ellipse cx="280" cy="250" rx="248" ry="98" transform="rotate(32 280 250)" opacity=".32"/>
+        <ellipse cx="280" cy="250" rx="266" ry="103" transform="rotate(-24 280 250)" opacity=".55"/>
+      </g>
+      <g fill="#bbd7ff">
+        {[[45,249],[87,77],[103,344],[92,190],[223,68],[314,96],[165,416],[430,411],[513,215],
+          [447,315],[266,448],[452,182],[365,408],[247,33],[397,126],[135,298],[522,312],[179,160]].map(([x,y],i) =>
+          <circle key={x} cx={x} cy={y} r={i%3+0.6} opacity={0.34 + (i%4)*0.17}/>)}
+        <path d="M389 38l2 10 9 2-9 2-2 10-2-10-9-2 9-2zM79 277l1 7 7 1-7 1-1 7-1-7-7-1 7-1z"/>
+      </g>
+      <circle cx="280" cy="250" r="130" fill="url(#globe)"/>
+      <circle cx="280" cy="250" r="130" fill="url(#glass)" stroke="url(#arc)" strokeWidth="2"/>
+      <path d="M169 213Q196 124 298 133" stroke="#e5faff" strokeWidth="9" filter="url(#shine)" opacity=".75"/>
+      <path d="M235 364Q328 399 388 301" stroke="#939aff" strokeWidth="5" filter="url(#shine)"/>
+      <path d="M157 267 C170 338 248 381 324 341 Q246 393 186 328Z" fill="#77eeff" opacity=".63" filter="url(#shine)"/>
+      <path d="M170 194 Q212 110 306 129 Q222 127 170 194Z" fill="white"/>
+      <path d="M370 168 Q448 267 354 349 Q427 264 370 168Z" fill="#bceaff" opacity=".86"/>
+      <ellipse cx="219" cy="156" rx="25" ry="5" fill="#fff" opacity=".84" transform="rotate(-29 219 156)"/>
+      <path d="M249 239v-20a31 31 0 0 1 62 0v20" stroke="url(#latch)" strokeWidth="11" strokeLinecap="round"/>
+      <rect x="233" y="231" width="94" height="76" rx="19" fill="url(#latch)"/>
+      <path d="M274 272a10 10 0 1 1 12 0v9a6 6 0 0 1-12 0z" fill="#354cae"/>
+      <path d="M14 250a266 103 0 0 0 532 0" transform="rotate(-24 280 250)" stroke="url(#arc)" strokeWidth="2"/>
+      <g fill="url(#globe)">
+        <circle cx="118" cy="112" r="18"/><circle cx="481" cy="362" r="12"/><circle cx="347" cy="460" r="6"/>
+      </g>
+      <circle cx="138" cy="397" r="18" fill="#5af7ff" opacity=".27" filter="url(#shine)"/>
+      <circle cx="138" cy="397" r="12" fill="url(#moon)"/>
+      <circle cx="464" cy="127" r="7" fill="url(#moon)"/>
+    </svg>
   );
 }
 
-// ─────────────────────────────────────────────────────────────
 function CreatedScreen({ palette, phrase, setPhrase, onGenerateSeed,
                          ttlOptions, ttlId, setTtlId,
                          groupOptions, groupMax, setGroupMax,
@@ -1003,7 +938,7 @@ function CreatedScreen({ palette, phrase, setPhrase, onGenerateSeed,
         display: 'flex', alignItems: 'center', justifyContent: 'space-between',
         marginBottom: 22,
       }}>
-        <button onClick={handleBack} aria-label="back" style={{
+        <button onClick={handleBack} aria-label={t('common.back')} style={{
           width: 44, height: 44, borderRadius: 14, padding: 0,
           background: 'rgba(255,255,255,0.06)',
           backdropFilter: 'blur(20px)', WebkitBackdropFilter: 'blur(20px)',
@@ -1348,7 +1283,7 @@ function JoinStep1({ palette, value, setValue, onBack, onNext }) {
   const validInput = trimmed.length > 0;
   const hashRegex = /^[a-f0-9]{32}$/i;
   const isHash = hashRegex.test(trimmed);
-  const finalHash = trimmed ? (isHash ? trimmed.toLowerCase() : md5(trimmed)) : '';
+  const finalHash = trimmed ? (isHash ? trimmed.toLowerCase() : md5(trimmed.toLowerCase())) : '';
 
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column',
@@ -1356,7 +1291,7 @@ function JoinStep1({ palette, value, setValue, onBack, onNext }) {
 
       {/* Header */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-        <div onClick={onBack} style={{
+        <button aria-label={t('common.back')} onClick={onBack} style={{
           width: 44, height: 44, borderRadius: 14,
           background: 'rgba(255,255,255,0.06)',
           backdropFilter: 'blur(20px)', WebkitBackdropFilter: 'blur(20px)',
@@ -1364,16 +1299,14 @@ function JoinStep1({ palette, value, setValue, onBack, onNext }) {
           display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer',
         }}>
           <Icon.Arrow size={16} color="#fff" dir="left" />
-        </div>
+        </button>
         <Logo size={9} palette={palette} />
         <div style={{ width: 44 }} />
       </div>
 
       {/* Title */}
       <div style={{ textAlign: 'center', marginTop: 36, animation: 'welcome-rise 0.5s ease both' }}>
-        <div style={{ fontSize: 28, fontWeight: 300, letterSpacing: -1, color: '#fff', lineHeight: 1.1 }}>
-          {t('join.title')}
-        </div>
+        <h1>{t('join.title')}</h1>
         <div style={{ marginTop: 8, fontSize: 13, color: 'var(--tx-60)', lineHeight: 1.55 }}>
           {t('join.subtitle')}
         </div>
@@ -1453,7 +1386,7 @@ function JoinStep2({ palette, value, password, setPassword,
   const trimmed = (value || '').trim();
   const hashRegex = /^[a-f0-9]{32}$/i;
   const isHash = hashRegex.test(trimmed);
-  const finalHash = trimmed ? (isHash ? trimmed.toLowerCase() : md5(trimmed)) : '';
+  const finalHash = trimmed ? (isHash ? trimmed.toLowerCase() : md5(trimmed.toLowerCase())) : '';
   const valid = trimmed.length > 0 && password.length >= 4 && !busy;
 
   const [peek, setPeek] = React.useState({ state: 'loading' });
@@ -2221,7 +2154,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
                        partnerOnline, partnerClaimed, partnerTyping, paired,
                        messages, sessionHash, sharePhrase, peerLastReadId,
                        safetyFingerprint,
-                       onSend, onDelete, onMarkRead, onReact, onBack, banner,
+                       onSend, onRetry, canAttach, isDirect, onEnablePush, onDelete, onMarkRead, onReact, onBack, banner,
                        blobError = null,
                        onAttach, onVoice, onBlobUrl, uploadProgress = 0,
                        connStatus = 'live',
@@ -2252,6 +2185,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
     return slotUtil.friendlyName(sessionHash || '', slotNum) || '';
   };
   const p = usePalette(palette);
+  const [pushState, setPushState] = React.useState('idle');
   const [input, setInput] = React.useState('');
   const inputRef = React.useRef(null);
   // Auto-grow the composer textarea to fit its content (1..~5 lines). Runs on
@@ -2273,11 +2207,10 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
   const [safetyOpen, setSafetyOpen] = React.useState(false);
   // one-time fingerprint nudge — shown once per session when keys are ready
   const [fpNudge, setFpNudge] = React.useState(false);
-  const fpNudgeShownKey = `nee2p.fp.nudge.${sessionHash || 'x'}`;
+  const nudgeShown = React.useRef(false);
   React.useEffect(() => {
-    if (!safetyFingerprint) return;
-    if (sessionStorage.getItem(fpNudgeShownKey)) return;
-    sessionStorage.setItem(fpNudgeShownKey, '1');
+    if (!safetyFingerprint || nudgeShown.current) return;
+    nudgeShown.current = true;
     setFpNudge(true);
     const t = setTimeout(() => setFpNudge(false), 8000);
     return () => clearTimeout(t);
@@ -2418,7 +2351,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
     if (!onMarkRead || messages.length === 0) return;
     const latestFromPeer = [...messages].reverse().find(m => {
       const sideNum = slotUtil.coerceSlot(m.side);
-      return sideNum !== null && sideNum !== perspective;
+      return !m.undecryptable && sideNum !== null && sideNum !== perspective;
     });
     if (!latestFromPeer) return;
     if (document.visibilityState !== 'visible') return;
@@ -2714,17 +2647,17 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
             position: 'absolute', inset: 0, borderRadius: 24,
             backdropFilter: 'blur(40px) saturate(180%)',
             WebkitBackdropFilter: 'blur(40px) saturate(180%)',
-            background: 'linear-gradient(135deg, rgba(255,255,255,0.10), rgba(255,255,255,0.04))',
-            boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.16), 0 8px 28px rgba(0,0,0,0.4), 0 0 0 0.5px rgba(255,255,255,0.10)',
+            background: 'var(--lens)',
+            boxShadow: 'var(--rim)',
           }} />
-          <div style={{ position: 'relative', padding: '12px 14px', display: 'flex',
+          <div className="chat-toolbar" style={{ position: 'relative', padding: '12px 14px', display: 'flex',
             alignItems: 'center', gap: 12 }}>
 
-            <div onClick={onBack} style={{ width: 40, height: 40, borderRadius: 12,
+            <button aria-label={t('common.back')} onClick={onBack} style={{ border: 0, width: 40, height: 40, borderRadius: 12,
               background: 'rgba(255,255,255,0.06)',
               display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', flexShrink: 0 }}>
               <Icon.Arrow size={14} color="#fff" dir="left" />
-            </div>
+            </button>
 
             {isGroup ? (
               // Group header: a row of small participant chips, max 4 visible
@@ -2814,7 +2747,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
               </>
             )}
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <div className="chat-tools" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               {/* Call button — visible when at least one peer is in the room.
                   Dimmed (not disabled) when peer appears offline: online state
                   comes from server-side SSE which can be stale for ~30s. Better
@@ -2822,7 +2755,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
                   outgoing-call timeout handles the truly-offline case.
                   MVP is 2-party audio; group calls TBD. */}
               {!isGroup && partnerClaimed && callSupported && (callState === 'idle' || callState === 'ended' || callState === 'failed') && (
-                <button onClick={() => { setDiagMode('pre-flight'); setDiagOpen(true); }}
+                <button onClick={() => { if (confirm(t('chat.call_privacy'))) { setDiagMode('pre-flight'); setDiagOpen(true); } }}
                   title={partnerOnline ? t('chat.call') : t('chat.call_offline_hint')}
                   aria-label={t('chat.call')}
                   style={{
@@ -2840,7 +2773,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
                 </button>
               )}
               {/* Invite button — always visible, opens ShareCodeCard as overlay */}
-              <button onClick={() => setInviteOpen(true)}
+              {!isDirect && <button onClick={() => setInviteOpen(true)}
                 title={t('chat.invite_title')}
                 aria-label={t('chat.invite')}
                 style={{
@@ -2853,7 +2786,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
                   <path d="M2 21c0-4 3-6 7-6" stroke="rgba(255,255,255,0.8)" strokeWidth="1.8" strokeLinecap="round"/>
                   <path d="M19 13v6M16 16h6" stroke="rgba(255,255,255,0.8)" strokeWidth="1.8" strokeLinecap="round"/>
                 </svg>
-              </button>
+              </button>}
               {/*
                 Safety-numbers button. Opens a modal with the 12-word
                 fingerprint computed in app.jsx from both sides' ECDH + KEM
@@ -2861,28 +2794,14 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
                 fingerprint isn't ready yet so the user can see we're
                 computing.
               */}
-              {/* Safety fingerprint nudge — shown once when keys are ready */}
-              {fpNudge && (
-                <button onClick={() => { setSafetyOpen(true); setFpNudge(false); }}
-                  title={t('chat.check_keys')}
-                  aria-label={t('chat.check_keys')}
-                  style={{
-                    width: 40, height: 40, borderRadius: 12, border: 'none', cursor: 'pointer',
-                    background: 'rgba(80,180,140,0.22)',
-                    boxShadow: 'inset 0 0 0 1px rgba(123,224,177,0.5), 0 0 14px rgba(123,224,177,0.2)',
-                    display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0,
-                    animation: 'welcome-rise 0.4s ease both',
-                  }}>
-                  <Icon.Shield size={15} color="#7be0b1" />
-                </button>
-              )}
               <button
-                onClick={() => setSafetyOpen(true)}
+                onClick={() => { setSafetyOpen(true); setFpNudge(false); }}
                 title={t('chat.security')}
                 aria-label={t('chat.security')}
                 style={{
                   width: 40, height: 40, borderRadius: 12, padding: 0,
                   border: '0.5px solid rgba(255,255,255,0.12)',
+                  boxShadow: fpNudge ? '0 0 0 1px #7be0b1' : 'none',
                   background: safetyFingerprint
                     ? 'rgba(80,180,140,0.18)'
                     : 'rgba(255,255,255,0.06)',
@@ -2981,6 +2900,16 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
           </div>
         )}
 
+        {onEnablePush && window.Notification?.permission === 'default' && pushState === 'idle' && (
+          <div className="push-offer">
+            <button onClick={async () => {
+              setPushState('asking');
+              setPushState(await onEnablePush() ? 'enabled' : 'failed');
+            }}>{t('chat.push')}</button>
+            <button aria-label={t('common.hide')} onClick={() => setPushState('hidden')}>×</button>
+          </div>
+        )}
+        {pushState === 'failed' && <div role="status" className="push-offer">{t('chat.push_failed')}</div>}
         {banner && (
           <div style={{ padding: '4px 16px 0' }}>
             <Glass radius={14} padding="8px 12px">
@@ -3282,7 +3211,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
                     by default, revealed on desktop :hover (touch users see
                     them when they long-press menu pops, where the cluster
                     footer of the LAST bubble already gives them the time). */}
-                <div className={isLastInCluster ? '' : 'nee2p-inner-time'} style={{
+                <div className={isLastInCluster || (m.delivery && m.delivery !== 'stored') ? '' : 'nee2p-inner-time'} style={{
                   fontSize: 10,
                   color: mine
                     ? (p.text === '#ffffff' ? 'rgba(255,255,255,0.8)' : 'rgba(10,10,16,0.55)')
@@ -3293,24 +3222,18 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
                                  // jiggle when hover toggles the inner row.
                 }}>
                   {m.time}
-                  {mine && isLastInCluster && (() => {
-                    const read = peerLastReadId && m.id <= peerLastReadId; // string compare ok if all ids same scheme; better: order by index
-                    const readByIndex = (() => {
-                      if (!peerLastReadId) return false;
-                      const mineIdx = messages.findIndex(x => x.id === m.id);
-                      const readIdx = messages.findIndex(x => x.id === peerLastReadId);
-                      return readIdx >= 0 && mineIdx >= 0 && readIdx >= mineIdx;
-                    })();
-                    const seen = readByIndex;
-                    return (
-                      <span style={{
-                        marginLeft: 4,
-                        color: seen
-                          ? (p.text === '#ffffff' ? '#9ad6ff' : '#3b82f6')
-                          : 'inherit',
-                        opacity: seen ? 1 : 0.85,
-                      }}>✓✓</span>
-                    );
+                  {mine && m.delivery === 'failed' && (
+                    <button className="retry-send" onPointerDown={e => e.stopPropagation()}
+                      onClick={() => onRetry(m.id)}>{t('chat.failed')} · {t('common.retry')}</button>
+                  )}
+                  {mine && m.delivery === 'queued' && <span role="status"> · {t('chat.queued')}</span>}
+                  {mine && m.delivery === 'sending' && <span role="status"> · {t('chat.sending')}</span>}
+                  {mine && isLastInCluster && m.delivery === 'stored' && (() => {
+                    const seen = peerLastReadId && messages.findIndex(x => x.id === peerLastReadId) >= messages.indexOf(m);
+                    const label = seen ? t('chat.read_status') : t('chat.accepted');
+                    return <span title={label} aria-label={label} style={{marginLeft: 5, color: seen ? '#acffe4' : 'inherit'}}>
+                      {seen ? '✓✓' : '✓'}
+                    </span>;
                   })()}
                 </div>
                 {/* Reactions footer: glass pills, one per emoji, tap to toggle.
@@ -3489,8 +3412,8 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
             position: 'absolute', inset: 0, borderRadius: 24,
             backdropFilter: 'blur(40px) saturate(180%)',
             WebkitBackdropFilter: 'blur(40px) saturate(180%)',
-            background: 'linear-gradient(135deg, rgba(255,255,255,0.10), rgba(255,255,255,0.04))',
-            boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.16), 0 -2px 30px rgba(0,0,0,0.4), 0 0 0 0.5px rgba(255,255,255,0.10)',
+            background: 'var(--lens)',
+            boxShadow: 'var(--rim)',
           }} />
           <div style={{ position: 'relative', padding: 6, display: 'flex', alignItems: 'center', gap: 6, overflow: 'visible' }}>
             <input
@@ -3507,7 +3430,8 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
             />
             <button
               type="button"
-              onPointerUp={onPaperclip}
+              onClick={onPaperclip} disabled={!canAttach}
+              title={canAttach ? t('chat.file_attach') : t('chat.attach_wait')}
               aria-label={t('chat.file_attach')}
               style={{
                 width: 40, height: 40, borderRadius: 14, border: 'none', cursor: 'pointer',
@@ -3569,7 +3493,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
                 </span>
               </div>
             ) : (
-              <textarea
+              <textarea className="composer-input"
                 ref={inputRef}
                 rows={1}
                 value={input}
@@ -3626,7 +3550,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
             )}
             {/* Action button: send when there is text; mic (hold-to-record) otherwise. */}
             {input.trim() && !recording ? (
-              <button onClick={send} style={{
+              <button aria-label={t('chat.send')} onClick={send} style={{
                 width: 40, height: 40, borderRadius: 16, border: 'none', cursor: 'pointer',
                 background: p.accent,
                 boxShadow: `0 4px 14px ${p.glow}, inset 0 1px 0 rgba(255,255,255,0.4)`,
@@ -3646,7 +3570,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
             ) : (
               <button
                 type="button"
-                disabled={micDenied}
+                disabled={micDenied || !canAttach}
                 onPointerDown={onMicPointerDown}
                 onPointerMove={onMicPointerMove}
                 onPointerUp={onMicPointerUp}
@@ -3742,7 +3666,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
         }}>
           <div onClick={e => e.stopPropagation()} style={{
             width: '100%', maxWidth: 420,
-            background: '#0f0f15',
+            background: 'var(--sheet)',
             boxShadow: 'inset 0 0 0 0.5px rgba(255,255,255,0.1), 0 32px 80px rgba(0,0,0,0.7)',
             borderRadius: 24, padding: '8px 0 4px', overflowY: 'auto', maxHeight: 'min(80vh, 80dvh)',
           }}>
@@ -3791,7 +3715,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
           animation: 'fade-up 0.18s ease',
         }}>
           <div style={{
-            width: '100%', maxWidth: 420, background: '#0f0f15',
+            width: '100%', maxWidth: 420, background: 'var(--sheet)',
             boxShadow: 'inset 0 0 0 0.5px rgba(255,255,255,0.1), 0 32px 80px rgba(0,0,0,0.7)',
             borderRadius: 24, padding: '20px 18px 18px',
           }}>
@@ -3823,7 +3747,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
                     boxShadow: 'inset 0 0 0 0.5px rgba(255,140,140,0.4)',
                     color: '#ff9a9a', fontSize: 14, fontWeight: 600, fontFamily: 'inherit',
                   }}>{t('chat.call_reject')}</button>
-                <button onClick={() => { if (onAnswerCall) onAnswerCall(); }}
+                <button onClick={() => { if (onAnswerCall && confirm(t('chat.call_privacy'))) onAnswerCall(); }}
                   style={{
                     flex: 1, minHeight: 50, borderRadius: 14, border: 'none', cursor: 'pointer',
                     background: 'rgba(80,180,140,0.25)',
@@ -3849,7 +3773,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
           onHangup={onHangup}
           onToggleMute={onToggleMute}
           onToggleSpeaker={onToggleSpeaker}
-          onCheckNetwork={() => { setDiagMode('post-failure'); setDiagOpen(true); }}
+          onCheckNetwork={() => { if (confirm(t('chat.call_privacy'))) { setDiagMode('post-failure'); setDiagOpen(true); } }}
         />
       )}
 
@@ -3890,7 +3814,7 @@ function ChatScreen({ palette, perspective, groupMax = 2, participants = null,
           padding: 16, animation: 'fade-up 0.18s ease',
         }}>
           <div style={{
-            width: '100%', maxWidth: 380, background: '#0f0f15',
+            width: '100%', maxWidth: 380, background: 'var(--sheet)',
             boxShadow: 'inset 0 0 0 0.5px rgba(255,255,255,0.1), 0 32px 80px rgba(0,0,0,0.7)',
             borderRadius: 20, padding: '18px 16px 14px',
           }}>
@@ -4168,9 +4092,13 @@ function _modeStatusStyle(status) {
 async function _probeOne(modeKey) {
   try {
     const probe = window.Nee2PProbe;
-    if (!probe || typeof probe.probeAll !== 'function') return null;
-    const all = await probe.probeAll();
-    return (all && all[modeKey]) || null;
+    if (!probe) return null;
+    if (modeKey === 'relay') {
+      const {status} = await probe.probeRelayReachable();
+      return {status: status === 'green' ? 'available' : status === 'red' ? 'unavailable' : 'limited'};
+    }
+    if (modeKey === 'direct') return {status: window.RTCPeerConnection ? 'limited' : 'unavailable'};
+    return {status: window.Nee2PBridge?.mpcStart ? 'limited' : 'unavailable'};
   } catch {
     return null;
   }
@@ -4342,7 +4270,7 @@ function _ModeCard({ mode, result, isActive, onSelect }) {
       <div style={{ height: 0.5, background: 'rgba(255,255,255,0.06)' }} />
 
       {/* Expandable checklist */}
-      <button
+      {total > 0 && <button
         onClick={() => setExpanded(e => !e)}
         style={{
           background: 'none', border: 'none', cursor: 'pointer',
@@ -4359,9 +4287,9 @@ function _ModeCard({ mode, result, isActive, onSelect }) {
           fontFamily: 'var(--ff-mono)', fontSize: 11,
           color: 'rgba(255,255,255,0.45)',
         }}>({greenCount}/{total})</span>
-      </button>
+      </button>}
 
-      {expanded && (
+      {total > 0 && expanded && (
         <div style={{ display: 'flex', flexDirection: 'column' }}>
           {rows.map((row, i) => <_ModeCheckRow key={i} row={row} />)}
         </div>
@@ -4433,28 +4361,15 @@ function ModeSwitcherSheet({ open, currentMode, onSelect, onClose }) {
     }
   }, []);
 
-  // On mount: trigger an initial probe, then subscribe to live updates.
+  // Opening this sheet must not contact trackers, STUN, or request LAN permissions.
   React.useEffect(() => {
     if (!open) return;
-    let cancelled = false;
-    runProbes();
-
-    let unsub = null;
-    if (window.Nee2PProbe && typeof window.Nee2PProbe.subscribe === 'function') {
-      try {
-        unsub = window.Nee2PProbe.subscribe((next) => {
-          if (!cancelled) { setResults(next || {}); setLastRunAt(Date.now()); }
-        });
-      } catch { /* ignore — keep initial result */ }
-    }
-
-    return () => {
-      cancelled = true;
-      if (typeof unsub === 'function') {
-        try { unsub(); } catch { /* ignore */ }
-      }
-    };
-  }, [open, runProbes]);
+    let active = true;
+    Promise.all(MODES.map(async ({key}) => [key, await _probeOne(key)])).then(pairs => {
+      if (active) setResults(Object.fromEntries(pairs));
+    });
+    return () => { active = false; };
+  }, [open]);
 
   if (!open) return null;
 
@@ -4469,7 +4384,7 @@ function ModeSwitcherSheet({ open, currentMode, onSelect, onClose }) {
       animation: 'fade-up 0.2s ease',
     }}>
       <div onClick={(e) => e.stopPropagation()} style={{
-        width: '100%', maxWidth: 460, background: '#0f0f15',
+        width: '100%', maxWidth: 460, background: 'var(--sheet)',
         boxShadow: 'inset 0 0 0 0.5px rgba(255,255,255,0.1), 0 32px 80px rgba(0,0,0,0.7)',
         borderTopLeftRadius: 24, borderTopRightRadius: 24,
         borderBottomLeftRadius: 24, borderBottomRightRadius: 24,
@@ -4481,7 +4396,7 @@ function ModeSwitcherSheet({ open, currentMode, onSelect, onClose }) {
           <div style={{ fontSize: 15, fontWeight: 600, color: '#fff' }}>{tr('mode.title')}</div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <button
-              onClick={runProbes}
+              onClick={() => { if (confirm(tr('mode.probe_confirm'))) runProbes(); }}
               disabled={probing}
               title="Run network checks"
               style={{
@@ -4492,7 +4407,7 @@ function ModeSwitcherSheet({ open, currentMode, onSelect, onClose }) {
                 fontSize: 11, padding: '5px 10px', borderRadius: 9999,
                 fontFamily: 'var(--ff-mono, ui-monospace, monospace)',
                 textTransform: 'uppercase', letterSpacing: 0.3,
-              }}>{probing ? '⟳ checking…' : '↻ check'}</button>
+              }}>{probing ? '…' : tr('mode.run_checks')}</button>
             <button onClick={onClose} style={{
               background: 'none', border: 'none', cursor: 'pointer',
               color: 'rgba(255,255,255,0.4)', fontSize: 20, padding: '0 4px',
@@ -4500,36 +4415,17 @@ function ModeSwitcherSheet({ open, currentMode, onSelect, onClose }) {
           </div>
         </div>
 
-        {/* Diagnostic strip — visible only when there's something to show */}
-        {(probeError || (lastRunAt && !probing) || (results && Object.keys(results).length === 0)) && (
-          <div style={{
-            marginBottom: 12, padding: '8px 12px', borderRadius: 8,
-            background: probeError ? 'rgba(232,90,90,0.12)' : 'rgba(255,255,255,0.03)',
-            fontSize: 10.5, color: probeError ? '#ff9a9a' : 'rgba(255,255,255,0.5)',
-            fontFamily: 'var(--ff-mono, ui-monospace, monospace)',
-            lineHeight: 1.4,
-          }}>
-            {probeError ? (
-              <>⚠ probe error: {probeError}</>
-            ) : (
-              <>last check: {lastRunAt ? new Date(lastRunAt).toLocaleTimeString() : '—'}
-                {' · '}probe modules: {[
-                  window.Nee2PProbe ? 'probe✓' : 'probe✗',
-                  window.NeeCall ? 'webrtc✓' : 'webrtc✗',
-                  window.TrackerRendezvous ? 'tracker✓' : 'tracker✗',
-                  window.Nee2PBridge ? 'bridge✓' : 'bridge✗',
-                ].join(' ')}</>
-            )}
-          </div>
-        )}
-
+        {probeError && <p role="alert">{tr('common.error')}</p>}
+        {lastRunAt && <p className="note-expiry">{tr('mode.checks.label')} · {new Date(lastRunAt).toLocaleTimeString()}</p>}
         {MODES.map(mode => (
           <_ModeCard
             key={mode.key}
             mode={mode}
             result={results ? results[mode.key] : null}
             isActive={currentMode === mode.key}
-            onSelect={onSelect}
+            onSelect={key => {
+              if (key !== 'direct' || confirm(tr('mode.direct_confirm'))) onSelect(key);
+            }}
           />
         ))}
 
@@ -4649,7 +4545,7 @@ function NetworkDiagnosticsModal({ onClose, mode = 'post-failure', onConfirm }) 
       animation: 'fade-up 0.2s ease',
     }}>
       <div onClick={(e) => e.stopPropagation()} style={{
-        width: '100%', maxWidth: 460, background: '#0f0f15',
+        width: '100%', maxWidth: 460, background: 'var(--sheet)',
         boxShadow: 'inset 0 0 0 0.5px rgba(255,255,255,0.1), 0 32px 80px rgba(0,0,0,0.7)',
         borderRadius: 24, padding: '20px 18px',
         maxHeight: 'min(85vh, 85dvh)', overflowY: 'auto',

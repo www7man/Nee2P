@@ -388,13 +388,13 @@
       <span lang="en">01 — The main thing</span>
     </h2>
     <h3 class="lead">
-      <span lang="ru">Сервер физически не видит ваши сообщения</span>
-      <span lang="en">The server physically cannot see your messages</span>
+      <span lang="ru">Сообщения шифруются в браузере</span>
+      <span lang="en">Messages are encrypted in the browser</span>
     </h3>
 
     <p>
-      <span lang="ru">Самая распространённая угроза — «сервис читает вашу переписку». В Nee2P. сервер не может этого сделать, даже если захочет или будет взломан. Ключ шифрования не покидает ваш браузер.</span>
-      <span lang="en">The most common threat is "the service reads your messages". In Nee2P. the server cannot do that — even if it wanted to, or if it was breached. The encryption key never leaves your browser.</span>
+      <span lang="ru">Релей получает шифротекст. Сверьте отпечатки ключей по другому доверенному каналу. Важно доверять и коду приложения, который загружает браузер. Взломанный сайт может отдать изменённый код.</span>
+      <span lang="en">The relay receives ciphertext. Compare safety fingerprints over another trusted channel. You also rely on the client code your browser loads. A compromised host could serve modified code.</span>
     </p>
 
     <h4>
@@ -403,8 +403,8 @@
     </h4>
     <ul>
       <li>
-        <span lang="ru">Ваша фраза → через <a href="https://ru.wikipedia.org/wiki/Argon2" target="_blank" rel="noopener">Argon2id</a> → часть ключа (не покидает браузер)</span>
-        <span lang="en">Your phrase → through <a href="https://en.wikipedia.org/wiki/Argon2" target="_blank" rel="noopener">Argon2id</a> → part of the key (never leaves the browser)</span>
+        <span lang="ru">В режиме Relay браузер использует идентификатор комнаты как вход для Argon2id. Этот идентификатор известен релею.</span>
+      <span lang="en">In Relay mode the browser uses the room identifier as input to Argon2id. The relay also knows this identifier.</span>
       </li>
       <li>
         <span lang="ru">Браузер генерирует одноразовую <a href="https://ru.wikipedia.org/wiki/Curve25519" target="_blank" rel="noopener">X25519</a>-пару (новую при каждом подключении)</span>
@@ -415,8 +415,8 @@
         <span lang="en">The browsers exchange <em>public</em> keys through the server — it only ever sees those</span>
       </li>
       <li>
-        <span lang="ru"><a href="https://ru.wikipedia.org/wiki/Протокол_Диффи_—_Хеллмана_на_эллиптических_кривых" target="_blank" rel="noopener">ECDH</a> + <a href="https://en.wikipedia.org/wiki/Kyber" target="_blank" rel="noopener">ML-KEM-768</a> + phrase → итоговый <a href="https://ru.wikipedia.org/wiki/Galois/Counter_Mode" target="_blank" rel="noopener">AES-256-GCM</a> ключ (только в браузере)</span>
-        <span lang="en"><a href="https://en.wikipedia.org/wiki/Elliptic-curve_Diffie%E2%80%93Hellman" target="_blank" rel="noopener">ECDH</a> + <a href="https://en.wikipedia.org/wiki/Kyber" target="_blank" rel="noopener">ML-KEM-768</a> + phrase → the final <a href="https://en.wikipedia.org/wiki/Galois/Counter_Mode" target="_blank" rel="noopener">AES-256-GCM</a> key (browser only)</span>
+        <span lang="ru"><a href="https://ru.wikipedia.org/wiki/Протокол_Диффи_—_Хеллмана_на_эллиптических_кривых" target="_blank" rel="noopener">ECDH</a> + <a href="https://en.wikipedia.org/wiki/Kyber" target="_blank" rel="noopener">ML-KEM-768</a> + производная идентификатора → парный <a href="https://ru.wikipedia.org/wiki/Galois/Counter_Mode" target="_blank" rel="noopener">AES-256-GCM</a> ключ (только в браузере)</span>
+        <span lang="en"><a href="https://en.wikipedia.org/wiki/Elliptic-curve_Diffie%E2%80%93Hellman" target="_blank" rel="noopener">ECDH</a> + <a href="https://en.wikipedia.org/wiki/Kyber" target="_blank" rel="noopener">ML-KEM-768</a> + derived room input → a pairwise <a href="https://en.wikipedia.org/wiki/Galois/Counter_Mode" target="_blank" rel="noopener">AES-256-GCM</a> key (browser only)</span>
       </li>
       <li>
         <span lang="ru">Сообщение шифруется: <code>AES-256-GCM(key, <a href="https://ru.wikipedia.org/wiki/Инициализирующий_вектор" target="_blank" rel="noopener">iv</a>, plaintext)</code></span>
@@ -441,8 +441,8 @@
   "ct": "&lt;encrypted text, base64&gt;"
 }</code></pre>
     <p class="dim">
-      <span lang="ru">Это всё. Без ключа — бессмысленный набор байт.</span>
-      <span lang="en">That's all. Without the key, it's a meaningless pile of bytes.</span>
+      <span lang="ru">Кроме зашифрованного содержимого релей видит IP, идентификатор комнаты, номера участников, время и размеры сообщений. При смене состава участники меняют ключи отправки. История до входа может быть недоступна.</span>
+      <span lang="en">The relay also sees IP addresses, room identifiers, slot numbers, timing and message sizes. Participants rotate sender keys on membership changes. Earlier history may be unavailable.</span>
     </p>
 
     <h4>
@@ -642,14 +642,18 @@
   <!-- 5. Нет трекеров -->
   <section>
     <h2 class="kicker">
-      <span lang="ru">05 — Никаких трекеров и CDN</span>
-      <span lang="en">05 — No trackers, no CDN</span>
+      <span lang="ru">05 — Сетевые подключения</span>
+      <span lang="en">05 — Network connections</span>
     </h2>
     <h3 class="lead">
-      <span lang="ru">Браузер ходит только на ваш relay</span>
-      <span lang="en">The browser only talks to your relay</span>
+      <span lang="ru">Чат через релей по умолчанию</span>
+      <span lang="en">Relay chat by default</span>
     </h3>
 
+    <p>
+      <span lang="ru">В режиме Relay для обычного чата достаточно своего сервера. Direct использует публичные трекеры и WebRTC. Direct, звонки и внешняя диагностика могут раскрыть ваш IP другим сервисам или собеседнику. Уведомления идут через push-службу браузера. Эти возможности включаются отдельно.</span>
+      <span lang="en">Standard Relay chat uses your own server. Direct uses public trackers and WebRTC. Direct, calls and external checks can expose your IP to other services or your peer. Notifications use the browser’s push service. These features are optional.</span>
+    </p>
     <ul>
       <li><span lang="ru">Google Analytics — нет</span><span lang="en">Google Analytics — none</span></li>
       <li><span lang="ru">Яндекс.Метрика — нет</span><span lang="en">Yandex.Metrica — none</span></li>
@@ -836,8 +840,8 @@ node server.js
       <span lang="en">Does the phrase leave the device?</span>
     </p>
     <p class="faq-a">
-      <span lang="ru">Нет. Фраза обрабатывается только в вашем браузере через <a href="https://ru.wikipedia.org/wiki/Argon2" target="_blank" rel="noopener">Argon2id</a> и становится частью ключа шифрования. На сервер уходит только идентификатор комнаты — <code><a href="https://ru.wikipedia.org/wiki/MD5" target="_blank" rel="noopener">md5</a>(phrase)</code>, по которому невозможно восстановить исходную фразу.</span>
-      <span lang="en">No. The phrase is processed only in your browser via <a href="https://en.wikipedia.org/wiki/Argon2" target="_blank" rel="noopener">Argon2id</a> and becomes part of the encryption key. Only the room identifier reaches the server — <code><a href="https://en.wikipedia.org/wiki/MD5" target="_blank" rel="noopener">md5</a>(phrase)</code>, from which the original phrase cannot be recovered.</span>
+      <span lang="ru">При входе в Relay браузер отправляет идентификатор <code>md5(phrase)</code>. Простую фразу можно угадать. Используйте случайный код и передайте его по доверенному каналу. При выборе «Запомнить» браузер сохраняет зашифрованные данные входа. Любой, у кого есть доступ к профилю, может вернуться в чат.</span>
+      <span lang="en">For Relay login the browser submits <code>md5(phrase)</code>. Weak phrases are guessable. Use the generated code and share it through a trusted channel. Remembering a room stores encrypted login details. Anyone with access to this profile may be able to reopen it.</span>
     </p>
 
     <p class="faq-q">

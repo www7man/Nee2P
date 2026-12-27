@@ -55,10 +55,7 @@ const TTL_OPTIONS = [
 const GROUP_OPTIONS = [2, 3, 4, 6, 8];
 const DEFAULT_GROUP_MAX = 2;
 
-// Per-file attachment cap. MUST stay in sync with MAX_BLOB_BYTES in server.js —
-// the server enforces it authoritatively (413 too-large), but we check client-
-// side first so the user gets an immediate, clear message instead of uploading
-// hundreds of MB only to be rejected. Keep this literal identical to server.js.
+// The relay adds 16 bytes to this plaintext cap for the AES-GCM tag.
 const MAX_BLOB_BYTES = 250 * 1024 * 1024;
 
 // Wire slot id (string 'A'/'B' for 2-party, number for groups) → internal
@@ -201,26 +198,63 @@ async function openTransportForMode(mode, room, password, handlers) {
     });
   }
   if (mode === 'direct') {
-    // Mode 2: tracker rendezvous + WebRTC. Phrase IS the password in our model
-    // (the password fed into deriveMasterKey on both sides yields the same
-    // infoHash / PSK). The role tie-breaker is internal to p2p-session.
-    const handle = await Nee2PTransport.open('direct', password, {
-      logger: (...a) => console.debug('[transport:direct]', ...a),
-      role: 'auto',
+    // The third argument here is the shared Direct phrase, never a relay
+    // login password. No relay claim, room lookup or device record in Direct.
+    const channel = await Nee2PTransport.open('direct', password);
+    let remote = null, active = false, expiryTimer;
+    const reactions = new Map();
+    const write = packet => channel.send(packet).catch(() => {
+      if (packet.type === 'msg') handlers.onSendError({id: packet.id});
     });
-    handle.onMessage = (m) => dispatchWireToHandlers(m, handlers);
-    handle.onPhase = (phase) => {
-      if (phase === 'connecting' || phase === 'handshake') {
-        handlers.onConnectionStatus?.('connecting');
-      } else if (phase === 'ready' || phase === 'paired') {
-        handlers.onConnectionStatus?.('connected');
-        handlers.onPaired?.({ pairedAt: Date.now() });
-      } else if (phase === 'dropped' || phase === 'failed' || phase === 'closed') {
-        handlers.onConnectionStatus?.('disconnected');
+    channel.onPhase = phase => {
+      if (phase !== 'ready') return;
+      remote = channel.initiator ? 'B' : 'A';
+      handlers.onOpen();
+    };
+    channel.onMessage = packet => {
+      if (!packet || !remote) return;
+      if (packet.type === 'intro' && !active && packet.pubKey && packet.kemPubKey) {
+        active = true;
+        const createdAt = Date.now();
+        const ttlMs = 86400000;
+        const claimed = { claimed: true, sealed: true };
+        handlers.onClaimResult({
+          ok: true, groupMax: 2, slot: remote === 'A' ? 'B' : 'A',
+          createdAt, expiresAt: createdAt + ttlMs, paired: true, epoch: 1,
+          slots: { A: claimed, B: claimed },
+          peers: [{ slot: remote, pubKey: packet.pubKey, kemPubKey: packet.kemPubKey }],
+        });
+        handlers.onPeerOnline({peer: remote, online: true});
+        handlers.onConnectionStatus('live');
+        expiryTimer = setTimeout(handlers.onRoomExpired, ttlMs);
+        return;
+      }
+      if (!active) return;
+      if (!['msg','received','delete','read','typing','key-req','sender-key','kem-ct','react','signal'].includes(packet.type)) return;
+      if (packet.type === 'received') { handlers.onMsgStored({id: packet.id}); return; }
+      if (packet.type === 'react') {
+        const key = packet.msgId + ':' + packet.emoji;
+        packet.op = reactions.has(key) ? 'remove' : 'add';
+        if (packet.op === 'add') reactions.set(key, true); else reactions.delete(key);
+      }
+      dispatchWireToHandlers({...packet, from: remote, peer: remote, fromSlot: remote, epoch: 1}, handlers);
+      if (packet.type === 'msg') write({type:'received', id:packet.id});
+    };
+    channel.onDrop = reason => {
+      clearTimeout(expiryTimer);
+      if (remote) handlers.onPeerOnline({peer: remote, online: false});
+      handlers.onConnectionStatus('lost');
+      handlers.onClose({reason, mode:'direct'});
+    };
+    return {
+      mode: 'direct',
+      close() { clearTimeout(expiryTimer); channel.close(); },
+      send(m) {
+        // Explicit allowlist: only the public halves of the chat keypairs.
+        if (m.type === 'claim') return write({ type:'intro', pubKey:m.pubKey, kemPubKey:m.kemPubKey });
+        if (m.type !== 'ack' && active) return write(m);
       }
     };
-    handle.onDrop = (reason) => handlers.onClose?.({ reason, mode: 'direct' });
-    return handle;
   }
   if (mode === 'local') {
     const handle = await Nee2PTransport.open('local', password, {
@@ -312,7 +346,8 @@ function App() {
   // ("Pushkin-22" and "pushkin-22" must derive the same room id).
   const [phrase, setPhrase] = React.useState('');
   const generateSeed = React.useCallback(() => {
-    const seed = 'nee2p-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+    const seed = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      x => x.toString(16).padStart(2, '0')).join('').match(/.{4}/g).join('-');
     setPhrase(seed);
   }, []);
   const [ttlId, setTtlId] = React.useState('24h');
@@ -354,20 +389,8 @@ function App() {
   // the same record without re-reading deviceKey state.
   const persistedRoomIdRef = React.useRef(null);
 
-  // ── connection mode (Phase 2a wiring) ─────────────────────
-  // 'relay'  — current behaviour, claim a slot via the WS relay.
-  // 'direct' — peer-to-peer WebRTC (planned for Phase 2b).
-  // 'local'  — same-LAN discovery (planned for Phase 2b).
-  // Persisted in localStorage under `nee2p_conn_mode`. Defaults to 'relay'
-  // so existing users see no behaviour change. The mode applies on the NEXT
-  // pair / claim — we don't switch transports mid-flight.
-  const [connMode, setConnMode] = React.useState(() => {
-    try {
-      const v = localStorage.getItem('nee2p_conn_mode');
-      if (v === 'relay' || v === 'direct' || v === 'local') return v;
-    } catch {}
-    return 'relay'; // default: backward-compatible
-  });
+  // External discovery requires a fresh opt-in in this tab.
+  const [connMode, setConnMode] = React.useState('relay');
 
   // Ref mirror of connMode so the connectAndClaim closure (memoized with a
   // stable dep list) can read the current value at call time without having
@@ -376,12 +399,11 @@ function App() {
   const connModeRef = React.useRef(connMode);
   React.useEffect(() => {
     connModeRef.current = connMode;
-    try { localStorage.setItem('nee2p_conn_mode', connMode); } catch {}
   }, [connMode]);
 
   const onChangeMode = React.useCallback((next) => {
     if (next !== 'relay' && next !== 'direct' && next !== 'local') return;
-    // Persisted on next render via the effect above.
+    connModeRef.current = next;
     // If user is mid-chat, do NOT switch mid-flight — the mode applies on next pair.
     setConnMode(next);
   }, []);
@@ -465,6 +487,11 @@ function App() {
   // single-peer scalars. Derived helpers below preserve the old API names.
   const [peerOnline, setPeerOnline] = React.useState(new Map());
   const [peerTyping, setPeerTyping] = React.useState(new Map());
+  // Outbox lifetime = one open chat. Never write drafts, retry envelopes
+  // or sender keys to browser storage.
+  const outbox = React.useRef(new Map());
+  const onlineSlots = React.useRef(new Set());
+  const [canDeliver, setCanDeliver] = React.useState(false);
   const [messages, setMessages] = React.useState([]);
   const [chatBanner, setChatBanner] = React.useState(null);
   // Transient error banner for attachment failures (file too large, relay full,
@@ -559,7 +586,7 @@ function App() {
   React.useEffect(() => {
     if (autoRestoreFiredRef.current) return;
     autoRestoreFiredRef.current = true;
-    if (!window.Nee2PPersist) return;
+    if (!window.Nee2PPersist || parseDeepLink()) return;
     (async () => {
       try {
         const enabled = await window.Nee2PPersist.isEnabled();
@@ -589,6 +616,7 @@ function App() {
         }
         const rec = await window.Nee2PPersist.load(target.roomId);
         if (!rec || !rec.phrase || !rec.password) return;
+        if (connModeRef.current !== 'relay') return;
         // Prime the join flow with the decrypted phrase + password and fire
         // submitJoin (which will run the full claim handshake — exactly the
         // same path as a manual login).
@@ -602,12 +630,12 @@ function App() {
           // we just decrypted.
           (async () => {
             setBusy(true);
-            const r = await connectAndClaim(target.roomId, rec.password);
+            if (connModeRef.current !== 'relay') { setBusy(false); return; }
+            const r = await connectAndClaim(target.roomId, rec.password).catch(() => ({ok:false}));
             setBusy(false);
             if (!r.ok) {
-              // Auto-restore failed (room probably expired server-side or the
-              // password was rotated server-side). Drop the stale record and
-              // fall back to the welcome screen — the user can re-enter.
+              // A temporary network or key-generation failure is not a logout.
+              if (r.reason !== 'locked' && r.reason !== 'expired') return;
               await window.Nee2PPersist.forget(target.roomId);
               setSavedRooms(prev => prev.filter(x => x.roomId !== target.roomId));
               return;
@@ -627,8 +655,8 @@ function App() {
             setScreen('chat');
             // Name the restored room's slot count — see restoreSavedRoom.
             setChatBanner(((window.Nee2Pi18n && window.Nee2Pi18n.t('chat.restored_banner_prefix')) || 'Сессия восстановлена · слотов:') + ' ' + gm);
-            // Refresh the snapshot so the latest expiresAt + sessionKey land.
-            await persistSessionSnapshot(rec.phrase, rec.password, rec.ttlMs);
+            // Refresh the snapshot so the latest expiry is recorded.
+            await persistSessionSnapshot(rec.phrase, rec.password, rec.ttlMs, r.expiresAt);
           })();
         }, 0);
       } catch (e) {
@@ -749,7 +777,12 @@ function App() {
   const pendingSenderBurnRef = React.useRef(new Map());
 
   // ── helpers ───────────────────────────────────────────────
+  // Invalidate queued callbacks before closing a superseded channel.
+  const connectionId = React.useRef(0);
+  const cancelClaim = React.useRef(null);
   const cleanupConnection = React.useCallback(() => {
+    connectionId.current++;
+    cancelClaim.current?.();
     if (wsRef.current) { try { wsRef.current.close(); } catch {} wsRef.current = null; }
     // Phase 2b: clear the fallback-modal state and the cached connect args
     // so a fresh session doesn't inherit stale retry inputs.
@@ -849,6 +882,9 @@ function App() {
     setCreatedAt(null); setExpiresAt(null);
     setPeerOnline(new Map());
     setPeerTyping(new Map());
+    outbox.current.clear();
+    onlineSlots.current.clear();
+    setCanDeliver(false);
     setMessages([]); setChatBanner(null);
     setConnStatus('live');
     setPeerLastReadIds(new Map());
@@ -909,6 +945,10 @@ function App() {
 
   // remote deletion arriving via SSE / poll
   const ingestDelete = React.useCallback((id) => {
+    outbox.current.delete(id);
+    for (const [slot, items] of pendingDecryptRef.current) {
+      if (typeof slot === 'number') pendingDecryptRef.current.set(slot, items.filter(it => it.id !== id));
+    }
     setMessages(prev => prev.filter(m => m.id !== id));
     // Cancel any pending burn timer for this id — nothing left to burn.
     const t = burnTimersRef.current.get(id);
@@ -1035,6 +1075,10 @@ function App() {
     const fromNum = coerceSlot(item.from);
     const mySlotNum = mySlotRef.current;
 
+    // A new room epoch retires the old sender keys. A delayed history
+    // entry cannot be decrypted by asking the peer for its current key.
+    if (typeof item.epoch === 'number' && item.epoch < currentEpochRef.current) return null;
+
     // Path 2: own echo on history restore. We may have just regenerated
     // mySenderKey, so this only works for items from the current epoch.
     // Otherwise (older epoch) → undecryptable (forward secrecy by design).
@@ -1106,6 +1150,7 @@ function App() {
     const reactions = (item.reactions && typeof item.reactions === 'object') ? item.reactions : {};
     const fromNum = coerceSlot(item.from);
     const pick = pickKeyForItem(item);
+    if (!pick && item.epoch < currentEpochRef.current) return;
 
     if (pick && pick.kind === 'pending') {
       // Buffer until the sender-key arrives. De-dup by id so a replay doesn't
@@ -1139,7 +1184,7 @@ function App() {
         if (prev.some(m => m.id === item.id)) return prev;
         return [...prev, {
           id: item.id, side: fromNum,
-          text: tr('chat.prev_key_encrypted'),
+          text: tr('chat.prev_key_encrypted'), undecryptable: true,
           time: item.time || nowHHMM(),
           // `at` is a CLIENT-side ingest timestamp (Date.now()) — used only by
           // ChatScreen for the cluster grouping + "10-minute gap" time-divider
@@ -1374,6 +1419,82 @@ function App() {
     return entry;
   }
 
+  function markDelivery(id, delivery) {
+    const item = outbox.current.get(id);
+    if (!item) return;
+    item.delivery = delivery;
+    if (delivery === 'stored') outbox.current.delete(id);
+    setMessages(prev => prev.map(m => m.id === id ? { ...m, delivery } : m));
+  }
+
+  function readyToDeliver() {
+    if (!mySenderKeyRef.current) return false;
+    for (const slot of onlineSlots.current) {
+      const peer = peerKeysRef.current.get(slot);
+      if (peer?.senderKey && peer.senderRoomEpoch === currentEpochRef.current) return true;
+    }
+    return false;
+  }
+
+  const draining = React.useRef(null);
+  async function flushOutbox() {
+    const client = wsRef.current;
+    const ready = !!client && readyToDeliver();
+    setCanDeliver(ready);
+    if (!ready || draining.current === client) return;
+    draining.current = client;
+    try {
+      for (const [id, item] of outbox.current) {
+        if (client !== wsRef.current || !readyToDeliver()) break;
+        if (item.delivery !== 'queued') continue;
+        const epoch = currentEpochRef.current;
+        const sk = mySenderKeyRef.current;
+        const version = mySenderKeyEpochRef.current;
+        if (!sk) break;
+        try {
+          // Only an explicit retry may resubmit a failed message. Never
+          // re-encrypt an old attachment under a new membership's keys.
+          if (item.packet && item.packet.epoch !== epoch) {
+            if (item.packet.blob) { markDelivery(id, 'failed'); continue; }
+            item.packet = null;
+          }
+          if (!item.packet) {
+            const { text, time, replyTo, expireSecAfterRead } = item;
+            const enc = await Nee2PCrypto.encryptWithSenderKey(sk, JSON.stringify({ text, time }));
+            if (client !== wsRef.current || !outbox.current.has(id)) continue;
+            if (sk !== mySenderKeyRef.current || epoch !== currentEpochRef.current || !readyToDeliver()) break;
+            item.packet = { type: 'msg', id, epoch, senderKeyEpoch: version, ...enc };
+            if (replyTo) item.packet.replyTo = replyTo;
+            if (expireSecAfterRead) item.packet.expireSecAfterRead = expireSecAfterRead;
+          }
+          markDelivery(id, 'sending');
+          client.send(item.packet);
+        } catch {
+          markDelivery(id, 'failed');
+        }
+      }
+    } finally {
+      if (draining.current === client) {
+        draining.current = null;
+        // A key change may have finished during asynchronous encryption.
+        if (client === wsRef.current && readyToDeliver() &&
+            [...outbox.current.values()].some(item => item.delivery === 'queued')) {
+          queueMicrotask(flushOutbox);
+        }
+      }
+    }
+  }
+
+  function acceptSenderKey(peer, raw, version, epoch) {
+    if (epoch !== currentEpochRef.current || epoch !== peer.pairwiseEpoch ||
+        (peer.senderRoomEpoch === epoch && version < peer.senderKeyEpoch)) return false;
+    peer.senderKey = raw;
+    peer.senderKeyEpoch = version;
+    peer.senderRoomEpoch = epoch;
+    flushOutbox();
+    return true;
+  }
+
   // Recompute the PAIRWISE key with peer `slotNum` for the current epoch.
   // Idempotent: same inputs → same key (within an epoch). Mixes our own
   // ephemeral X25519 + the peer's pubKey + phrase + (optional) PQ shared.
@@ -1381,7 +1502,8 @@ function App() {
   const recomputePairwiseKey = React.useCallback(async (slotNum, epoch) => {
     if (!myKeyPairRef.current || !phraseKeyRawRef.current) return null;
     const peer = peerKeysRef.current.get(slotNum);
-    if (!peer || !peer.pubKey) return null;
+    if (!peer?.pubKey || !peer.kemShared || peer.kemEpoch !== epoch ||
+        epoch !== currentEpochRef.current) return null;
     try {
       const kemShared = peer.kemShared || null;
       const k = await Nee2PCrypto.derivePeerKey(
@@ -1391,6 +1513,7 @@ function App() {
         roomIdRef.current,
         kemShared,
       );
+      if (peerKeysRef.current.get(slotNum) !== peer || epoch !== currentEpochRef.current) return null;
       peer.pairwiseKey = k;
       peer.pairwiseEpoch = epoch;
       // FIX 11: drain any sender-key envelopes that arrived BEFORE the
@@ -1405,12 +1528,7 @@ function App() {
         for (const env of pendingSks) {
           try {
             const raw = await Nee2PCrypto.unwrapSenderKey(k, env.ivB64, env.ctB64);
-            if (peer.senderKeyEpoch == null
-                || typeof env.senderKeyEpoch !== 'number'
-                || env.senderKeyEpoch >= peer.senderKeyEpoch) {
-              peer.senderKey = raw;
-              if (typeof env.senderKeyEpoch === 'number') peer.senderKeyEpoch = env.senderKeyEpoch;
-            }
+            acceptSenderKey(peer, raw, env.senderKeyEpoch, env.epoch);
           } catch (e) {
             console.warn('drain unwrapSenderKey failed:', e && e.message ? e.message : e);
           }
@@ -1450,11 +1568,15 @@ function App() {
     if (!wsRef.current) return;
     if (!mySenderKeyRef.current) return;
     const peer = peerKeysRef.current.get(slotNum);
-    if (!peer || !peer.pairwiseKey) return;
+    if (!peer || !peer.pairwiseKey || peer.pairwiseEpoch !== epoch || epoch !== currentEpochRef.current) return;
+    // Do not send a pre-KEM copy while the hybrid handshake is in progress.
+    if (!peer.kemShared || peer.kemEpoch !== epoch) return;
     if (peer.sentSenderKey === epoch
         && peer.sentSenderKeyEpoch === mySenderKeyEpochRef.current) return;
     try {
-      const env = await Nee2PCrypto.wrapSenderKey(peer.pairwiseKey, mySenderKeyRef.current);
+      const client = wsRef.current, sk = mySenderKeyRef.current;
+      const env = await Nee2PCrypto.wrapSenderKey(peer.pairwiseKey, sk);
+      if (client !== wsRef.current || sk !== mySenderKeyRef.current || epoch !== currentEpochRef.current) return;
       wsRef.current.send({
         type: 'sender-key',
         toSlot: slotForWire(slotNum, groupMaxRef.current),
@@ -1484,7 +1606,7 @@ function App() {
   React.useEffect(() => {
     const iv = setInterval(() => {
       let pending = 0;
-      for (const list of pendingDecryptRef.current.values()) pending += list ? list.length : 0;
+      for (const [slot, list] of pendingDecryptRef.current) if (typeof slot === 'number') pending += list.length;
       const shouldShow = pending > 0;
       if (shouldShow === rekeyBannerRef.current) return;
       rekeyBannerRef.current = shouldShow;
@@ -1567,6 +1689,7 @@ function App() {
   // waits for it. Symmetric so both arrive at the same shared.
   const applyPeerPubKey = React.useCallback(async (peerSlotId, peerPubB64, peerKemPubB64, epoch) => {
     if (typeof epoch !== 'number') return;
+    if (epoch < currentEpochRef.current) return;
     const slotNum = coerceSlot(peerSlotId);
     if (slotNum === null) return;
     if (slotNum === mySlotRef.current) return;          // ignore self-echoes
@@ -1591,6 +1714,21 @@ function App() {
     if (epoch > currentEpochRef.current) {
       currentEpochRef.current = epoch;
       setCurrentEpoch(epoch);
+      setCanDeliver(false);
+      for (const other of peerKeysRef.current.values()) {
+        other.senderKey?.fill(0);
+        other.senderKey = null;
+        other.senderKeyEpoch = null;
+        other.kemShared?.fill(0);
+        other.kemShared = null;
+        other.pairwiseKey = null;
+        other.kemPacket = null;
+      }
+      for (const [slot, items] of pendingDecryptRef.current) {
+        const keep = items.filter(it => it.epoch >= epoch);
+        if (keep.length) pendingDecryptRef.current.set(slot, keep);
+        else pendingDecryptRef.current.delete(slot);
+      }
       // First time we hit this epoch → rotate our own sender key so the new
       // joiner (or anyone whose pubkey changed) gets a fresh key tied to the
       // new HKDF. Skip if we haven't initialised one yet.
@@ -1600,9 +1738,12 @@ function App() {
       rotateMySenderKey();
     }
 
-    // First pass: derive the pre-quantum pairwise key so we can ship our SK
-    // even before the KEM round-trip completes.
-    await recomputePairwiseKey(slotNum, epoch);
+    if (!peerPubB64 || !peerKemPubB64 || !peer.pubKey || !peer.kemPub) {
+      setChatBanner(tr('chat.no_hybrid'));
+      return;
+    }
+    // The responder derives its pairwise key only after receiving kem-ct.
+    if (peer.kemEpoch === epoch && !peer.pairwiseKey) await recomputePairwiseKey(slotNum, epoch);
 
     // Refresh the per-peer safety fingerprint.
     recomputeSafetyFingerprint();
@@ -1621,14 +1762,18 @@ function App() {
         && peer.kemSentEpoch !== epoch) {
       try {
         const { sharedSecret, ct } = await Nee2PCrypto.kemEncapsulate(peer.kemPub);
+        if (peerKeysRef.current.get(slotNum) !== peer || epoch !== currentEpochRef.current) return;
         peer.kemShared = sharedSecret;
+        peer.kemEpoch = epoch;
         await recomputePairwiseKey(slotNum, epoch);
+        if (peerKeysRef.current.get(slotNum) !== peer || epoch !== currentEpochRef.current) return;
         const ctB64 = Nee2PCrypto.exportPub(ct);
-        wsRef.current.send({
+        peer.kemPacket = {
           type: 'kem-ct',
           toSlot: slotForWire(slotNum, groupMaxRef.current),
           ct: ctB64, epoch,
-        });
+        };
+        wsRef.current.send(peer.kemPacket);
         peer.kemSentEpoch = epoch;
       } catch (e) {
         console.warn('kem encapsulate failed:', e && e.message ? e.message : e);
@@ -1642,31 +1787,6 @@ function App() {
     await shipSenderKeyToPeer(slotNum, epoch);
     if (changed) await replayPendingFor(slotNum);
 
-    // Persistence — if this room has an existing persisted record, refresh it
-    // with the new sessionKey + epoch so the SW can decrypt push payloads from
-    // the latest epoch. No-op when persistence isn't enabled for this device
-    // OR when this room was never persisted (the user didn't tick "remember
-    // me" on Create/Join). We pull phrase/password from the live record
-    // already in IDB so we don't need to plumb them through every callsite.
-    try {
-      if (persistedRoomIdRef.current === roomIdRef.current && window.Nee2PPersist) {
-        const existing = await window.Nee2PPersist.load(roomIdRef.current);
-        if (existing) {
-          const sessionKey = await _wrappedSessionKeyForPersist();
-          await window.Nee2PPersist.save({
-            roomId:     roomIdRef.current,
-            slot:       mySlotRef.current == null ? 0 : mySlotRef.current,
-            phrase:     existing.phrase,
-            password:   existing.password,
-            sessionKey,
-            epoch:      currentEpochRef.current || 0,
-            groupMax:   groupMaxRef.current || DEFAULT_GROUP_MAX,
-            ttlMs:      existing.ttlMs || 0,
-            expiresAt:  existing.expiresAt || 0,
-          });
-        }
-      }
-    } catch {}
   }, [recomputePairwiseKey, recomputeSafetyFingerprint, rotateMySenderKey,
       shipSenderKeyToPeer, replayPendingFor]);
 
@@ -1676,7 +1796,7 @@ function App() {
   // any buffered msgs that might decrypt now.
   const applyKemCt = React.useCallback(async (ctB64, fromSlotId, epoch) => {
     if (typeof epoch !== 'number') return;
-    if (!myKemKeypairRef.current) return;
+    if (!myKemKeypairRef.current || epoch !== currentEpochRef.current) return;
     const fromNum = coerceSlot(fromSlotId);
     if (fromNum === null || fromNum === mySlotRef.current) return;
     // Only the higher slot consumes ct (lower slot initiated).
@@ -1685,15 +1805,13 @@ function App() {
     try {
       const ct = Nee2PCrypto.importPub(ctB64);
       const shared = await Nee2PCrypto.kemDecapsulate(myKemKeypairRef.current.secretKey, ct);
+      if (peerKeysRef.current.get(fromNum) !== peer || epoch !== currentEpochRef.current) return;
       peer.kemShared = shared;
+      peer.kemEpoch = epoch;
       await recomputePairwiseKey(fromNum, epoch);
       // Replay any buffered legacy-pairwise msgs.
       await replayPendingFor(fromNum);
-      // Pairwise just upgraded pre-PQ → PQ-augmented. Our previous ship
-      // (in applyPeerPubKey, before KEM ct arrived) was wrapped under the
-      // pre-PQ pairwise, which the peer cannot unwrap because their pairwise
-      // for us is the PQ-augmented version. Invalidate the dedup marker so
-      // the guard in shipSenderKeyToPeer doesn't block the PQ re-ship.
+      // A repeated ciphertext may be recovery from a lost sender-key packet.
       peer.sentSenderKey = null;
       peer.sentSenderKeyEpoch = null;
       // Re-ship our sender key now that we have a PQ-upgraded pairwise key.
@@ -1708,13 +1826,13 @@ function App() {
   const applySenderKey = React.useCallback(async (fromSlotId, ivB64, ctB64, senderKeyEpoch, epoch) => {
     const fromNum = coerceSlot(fromSlotId);
     if (fromNum === null || fromNum === mySlotRef.current) return;
+    if (epoch !== currentEpochRef.current) return;
     const peer = ensurePeer(fromNum);
-    if (!peer.pairwiseKey) {
+    if (!peer.pairwiseKey || peer.kemEpoch !== epoch) {
       // We don't have a pairwise key for this peer yet (probably a race —
       // their pubkey hasn't been processed). Buffer the envelope and retry
       // when the pairwise key lands. We piggyback on pendingDecryptRef by
       // namespacing under a synthetic id.
-      const pendingKey = '__sender_key__';
       const list = pendingDecryptRef.current.get(`sk:${fromNum}`) || [];
       list.push({ ivB64, ctB64, senderKeyEpoch, epoch });
       pendingDecryptRef.current.set(`sk:${fromNum}`, list);
@@ -1722,12 +1840,7 @@ function App() {
     }
     try {
       const raw = await Nee2PCrypto.unwrapSenderKey(peer.pairwiseKey, ivB64, ctB64);
-      // Only accept newer epochs (de-dup on retransmits / stale buffered).
-      if (peer.senderKeyEpoch == null
-          || typeof senderKeyEpoch !== 'number'
-          || senderKeyEpoch >= peer.senderKeyEpoch) {
-        peer.senderKey = raw;
-        if (typeof senderKeyEpoch === 'number') peer.senderKeyEpoch = senderKeyEpoch;
+      if (acceptSenderKey(peer, raw, senderKeyEpoch, epoch)) {
         await replayPendingFor(fromNum);
         // Also drain any buffered WebRTC signals from this peer — they were
         // held back because we didn't have their sender-key yet.
@@ -1765,39 +1878,16 @@ function App() {
 
   // ── persistence helpers ───────────────────────────────────
   //
-  // Wrap our current sender-key bytes as a NON-EXTRACTABLE AES-GCM CryptoKey
-  // so the SW (push.js handler) can call crypto.subtle.decrypt() against push
-  // payloads without ever holding the raw bytes. The key is structured-clone-
-  // copied into IndexedDB by Nee2PPersist.save(). Returns null when there's no
-  // current sender key (e.g. we're in legacy phrase-only mode).
-  async function _wrappedSessionKeyForPersist() {
-    const raw = mySenderKeyRef.current;
-    if (raw && raw.length === 32) {
-      try {
-        return await crypto.subtle.importKey(
-          'raw', raw, { name: 'AES-GCM', length: 256 },
-          /*extractable*/ false, ['decrypt']
-        );
-      } catch (e) {
-        console.warn('persistence: import sender key failed:', e && e.message);
-      }
-    }
-    // Legacy fallback — phrase-derived AES key. Already non-extractable from
-    // crypto.js's deriveKey(). Pass it through directly.
-    if (aesKeyRef.current) return aesKeyRef.current;
-    return null;
-  }
-
   // Persist the current room snapshot. Pulls phrase/password/slot/epoch from
   // the live refs; the only argument is the original phrase string (whatever
   // the user typed) and the password — both need to be the ORIGINALS so the
   // restore path can re-derive the session from scratch via deriveKey +
   // passwordSlotHash. Idempotent: safe to call on every epoch bump.
-  const persistSessionSnapshot = React.useCallback(async (phraseStr, pwdStr, ttlMs) => {
+  const persistSessionSnapshot = React.useCallback(async (phraseStr, pwdStr, ttlMs, expiresAt) => {
     if (!window.Nee2PPersist) return false;
     const enabled = await window.Nee2PPersist.isEnabled();
     if (!enabled) return false;
-    const sessionKey = await _wrappedSessionKeyForPersist();
+    // The opt-in login record never needs a traffic key.
     const roomId = roomIdRef.current;
     if (!roomId) return false;
     const ok = await window.Nee2PPersist.save({
@@ -1805,7 +1895,6 @@ function App() {
       slot:       mySlotRef.current == null ? 0 : mySlotRef.current,
       phrase:     phraseStr || '',
       password:   pwdStr || '',
-      sessionKey,
       epoch:      currentEpochRef.current || 0,
       groupMax:   groupMaxRef.current || DEFAULT_GROUP_MAX,
       ttlMs:      typeof ttlMs === 'number' ? ttlMs : 0,
@@ -1813,7 +1902,7 @@ function App() {
     });
     if (ok) persistedRoomIdRef.current = roomId;
     return ok;
-  }, [expiresAt]);
+  }, []);
 
   // Forget the persisted record for a specific room. Used by:
   //   • the "close session forever" confirm dialog,
@@ -1831,38 +1920,34 @@ function App() {
   // open WS + claim. Returns the claim-result message.
   const connectAndClaim = React.useCallback(async (hash, pwd, opts = {}) => {
     if (wsRef.current) { try { wsRef.current.close(); } catch {} wsRef.current = null; }
+    const attempt = ++connectionId.current;
+    const active = () => attempt === connectionId.current;
+    const cancelled = {ok: false, reason: 'cancelled'};
     const derived = await Nee2PCrypto.deriveKey(hash);
-    aesKeyRef.current = derived.key;
+    if (!active()) return cancelled;
+    const passwordHash = opts.directPhrase ? null : await Nee2PCrypto.passwordSlotHash(hash, pwd);
+    // Require both cryptographic primitives before claiming a slot. Publish our
+    // public keys only after both local keypairs have been generated.
+    let kp, kkp;
+    try {
+      kp = await Nee2PCrypto.generateEphemeralKeypair();
+      kkp = await Nee2PCrypto.generateKemKeypair();
+    } catch {
+      derived.rawBytes.fill(0);
+      return {ok: false, reason: 'crypto-required'};
+    }
+    if (!active()) {
+      derived.rawBytes.fill(0);
+      kkp.secretKey.sk.fill(0);
+      return cancelled;
+    }
+    const pubKeyB64 = Nee2PCrypto.exportPub(kp.pubKey);
+    const kemPubKeyB64 = Nee2PCrypto.exportPub(kkp.pubKey);
+    aesKeyRef.current = derived.key; // legacy receive only
     phraseKeyRawRef.current = derived.rawBytes;
     roomIdRef.current = hash;
-    const passwordHash = await Nee2PCrypto.passwordSlotHash(hash, pwd);
-
-    // Generate the ephemeral X25519 keypair for this connection. If the
-    // X25519 stack is unavailable (no Subtle, no CDN libs loaded) we fall
-    // through to phrase-only mode by omitting pubKey from the claim — the
-    // server treats that as a legacy client.
-    let pubKeyB64 = null;
-    try {
-      const kp = await Nee2PCrypto.generateEphemeralKeypair();
-      myKeyPairRef.current = kp;
-      pubKeyB64 = Nee2PCrypto.exportPub(kp.pubKey);
-    } catch (e) {
-      console.warn('X25519 unavailable, falling back to phrase-only encryption:', e && e.message ? e.message : e);
-      myKeyPairRef.current = null;
-    }
-
-    // Generate the per-connection ML-KEM-768 keypair (post-quantum hybrid).
-    // Same graceful-degradation policy: if mlkem fails to load the claim
-    // still proceeds and the session uses pre-quantum X25519+phrase only.
-    let kemPubKeyB64 = null;
-    try {
-      const kkp = await Nee2PCrypto.generateKemKeypair();
-      myKemKeypairRef.current = kkp;
-      kemPubKeyB64 = Nee2PCrypto.exportPub(kkp.pubKey);
-    } catch (e) {
-      console.warn('ML-KEM-768 unavailable, falling back to pre-quantum hybrid:', e && e.message ? e.message : e);
-      myKemKeypairRef.current = null;
-    }
+    myKeyPairRef.current = kp;
+    myKemKeypairRef.current = kkp;
 
     // Generate our SENDER KEY upfront so we can ship it the moment peer-pubkey
     // events land. mySenderKeyEpoch starts at 1 (rotateMySenderKey bumps it).
@@ -1875,7 +1960,9 @@ function App() {
     // screen full of "[зашифровано прежним ключом — недоступно]" placeholders
     // even though the key was about to land milliseconds later.
     let workQueue = Promise.resolve();
-    const enqueue = (fn) => { workQueue = workQueue.then(fn, fn).catch(() => {}); };
+    const enqueue = fn => {
+      workQueue = workQueue.then(() => active() && fn()).catch(() => {});
+    };
 
     return await new Promise((resolve) => {
       let resolved = false;
@@ -1887,6 +1974,7 @@ function App() {
         if (resolved) return;
         resolved = true;
         clearTimeout(claimTimer);
+        cancelClaim.current = null;
         resolve(v);
       };
       // Claim timeout: if claim-result never arrives (lost response, transport
@@ -1902,6 +1990,7 @@ function App() {
         try { if (wsRef.current) { wsRef.current.close(); } } catch {}
         done({ ok: false, reason: 'timeout' });
       }, 30000);
+      cancelClaim.current = () => done(cancelled);
       const claimRequest = { type: 'claim', passwordHash };
       if (opts.ttlMs)      claimRequest.ttlMs      = opts.ttlMs;
       if (opts.groupMax)   claimRequest.groupMax   = opts.groupMax;
@@ -1914,7 +2003,7 @@ function App() {
       // users who never leave the default). For 'direct' / 'local' the
       // transport's single onMessage is fanned out to the same per-type
       // handlers below via dispatchWireToHandlers.
-      const modeForThisOpen = connModeRef.current;
+      const modeForThisOpen = opts.directPhrase ? 'direct' : connModeRef.current;
       const handlers = {
         onOpen: () => {
           // The handle is assigned to wsRef.current synchronously after the
@@ -1983,9 +2072,12 @@ function App() {
           setPaired(true);
           setPairedAt(m.pairedAt);
         },
-        onPeerOnline: (m) => {
+        onPeerOnline: (m) => enqueue(() => {
           const slotNum = coerceSlot(m.peer);
           if (slotNum === null) return;
+          if (m.online) onlineSlots.current.add(slotNum);
+          else onlineSlots.current.delete(slotNum);
+          flushOutbox();
           setPeerOnline(prev => {
             const next = new Map(prev);
             next.set(slotNum, !!m.online);
@@ -2014,7 +2106,7 @@ function App() {
               return next;
             });
           }
-        },
+        }),
         onPeerPubkey: (m) => {
           // Derive a new pairwise key for this epoch & ship our sender key.
           // Serialized so any following msg/msg-batch waits.
@@ -2036,6 +2128,8 @@ function App() {
           // hand to NeeCall.
           enqueue(() => ingestSignal(m));
         },
+        onMsgStored: m => markDelivery(m.id, 'stored'),
+        onSendError: m => markDelivery(m.id, 'failed'),
         onMsg: (m) => { enqueue(() => ingestMessage(m)); },
         onMsgBatch: (m) => {
           if (!Array.isArray(m.items)) return;
@@ -2058,6 +2152,7 @@ function App() {
           const now = Date.now();
           if (peer._lastKeyReqReshipAt && now - peer._lastKeyReqReshipAt < 15000) return;
           peer._lastKeyReqReshipAt = now;
+          if (peer.kemPacket?.epoch === currentEpochRef.current) wsRef.current?.send(peer.kemPacket);
           peer.sentSenderKey = -1; // bypass per-epoch dedupe once
           shipSenderKeyToPeer(slotNum, currentEpochRef.current).catch(() => {});
         },
@@ -2109,6 +2204,7 @@ function App() {
           });
         },
         onReact: (m) => { ingestReact(m.msgId, m.emoji, m.from, m.op); },
+        onSessionReplaced: () => resetAll(tr('chat.replaced')),
         onRoomExpired: () => {
           // Drop the persisted record (if any) — the room is gone server-side
           // and nothing we have can re-enter it. Best-effort: forget() swallows
@@ -2144,7 +2240,10 @@ function App() {
       // Kick off the transport open. For relay this is a thin wrap around
       // Nee2PWS.createClient (same connection underneath); for direct/local
       // it bootstraps the rendezvous + p2p-session / MultipeerConnectivity.
-      openTransportForMode(modeForThisOpen, hash, pwd, handlers).then((handle) => {
+      const guarded = Object.fromEntries(Object.entries(handlers).map(([name, fn]) =>
+        [name, (...args) => { if (active()) return fn(...args); }]));
+      openTransportForMode(modeForThisOpen, hash, opts.directPhrase || pwd, guarded).then((handle) => {
+        if (resolved) { handle.close(); return; }
         wsRef.current = handle;
         lastConnectArgsRef.current = { hash, pwd, opts };
       }, (err) => {
@@ -2157,6 +2256,36 @@ function App() {
       forgetSessionRecord]);
 
   // ── flow actions ──────────────────────────────────────────
+  const openDirectChat = async () => {
+    const secret = phrase.trim();
+    if (!secret || busy) return;
+    setBusy(true);
+    setFlowError(null);
+    const attempt = connectionId.current + 1;
+    try {
+      const hash = md5(secret);
+      const result = await connectAndClaim(hash, '', {directPhrase: secret});
+      if (connectionId.current !== attempt) return;
+      if (result.reason === 'crypto-required') { setFlowError(tr('flow.crypto_required')); return; }
+      if (!result.ok) throw new Error('Direct failed');
+      const slot = coerceSlot(result.slot);
+      setActiveHash(hash);
+      setMySlot(slot);
+      setSlots(result.slots);
+      setPaired(true);
+      setCreatedAt(result.createdAt);
+      setExpiresAt(result.expiresAt);
+      setScreen('chat');
+    } catch {
+      if (connectionId.current !== attempt) return;
+      cleanupConnection();
+      setFlowError(tr('direct.retry'));
+      setBusy(false);
+    } finally {
+      if (connectionId.current === attempt) setBusy(false);
+    }
+  };
+
   const goCreate = () => {
     cleanupConnection();
     setFlowError(null);
@@ -2164,6 +2293,7 @@ function App() {
     setPhrase('');
     setTtlId('24h');
     setCreateGroupMax(DEFAULT_GROUP_MAX);
+    if (connMode === 'direct') { generateSeed(); setScreen('direct'); return; }
     setScreen('created');
   };
 
@@ -2172,6 +2302,7 @@ function App() {
     setFlowError(null);
     setPassword('');
     setJoinValue('');
+    if (connMode === 'direct') { setPhrase(''); setScreen('direct'); return; }
     setScreen('join');
   };
 
@@ -2196,16 +2327,17 @@ function App() {
   // Restore a specific saved room (from the WelcomeScreen multi-room list).
   // Same code path as the single-room auto-restore — just driven by user tap.
   const restoreSavedRoom = React.useCallback(async (roomId) => {
-    if (!window.Nee2PPersist || busy) return;
+    if (!window.Nee2PPersist || busy || connModeRef.current !== 'relay') return;
     const rec = await window.Nee2PPersist.load(roomId);
     if (!rec || !rec.phrase || !rec.password) return;
     setJoinValue(rec.phrase);
     setPassword(rec.password);
     setRememberMe(true);
     setBusy(true);
-    const r = await connectAndClaim(roomId, rec.password);
+    const r = await connectAndClaim(roomId, rec.password).catch(() => ({ok:false}));
     setBusy(false);
     if (!r.ok) {
+      if (r.reason !== 'locked' && r.reason !== 'expired') return;
       await window.Nee2PPersist.forget(roomId);
       setSavedRooms(prev => prev.filter(x => x.roomId !== roomId));
       return;
@@ -2228,7 +2360,7 @@ function App() {
     // believed they had just created a 4-slot one — joiners then saw "2/2
     // taken" and nobody understood why. The banner names the room size.
     setChatBanner(((window.Nee2Pi18n && window.Nee2Pi18n.t('chat.restored_banner_prefix')) || 'Сессия восстановлена · слотов:') + ' ' + gm);
-    await persistSessionSnapshot(rec.phrase, rec.password, rec.ttlMs);
+    await persistSessionSnapshot(rec.phrase, rec.password, rec.ttlMs, r.expiresAt);
   }, [busy, connectAndClaim, persistSessionSnapshot]);
 
   const submitCreate = async () => {
@@ -2247,6 +2379,8 @@ function App() {
       return;
     }
     setBusy(false);
+    if (r.reason === 'cancelled') return;
+    if (r.reason === 'crypto-required') { setFlowError(tr('flow.crypto_required')); return; }
     if (!r.ok) {
       setFlowError(r.reason === 'locked'
         ? tr('flow.create.phrase_in_use')
@@ -2273,15 +2407,13 @@ function App() {
     setChatBanner(((window.Nee2Pi18n && window.Nee2Pi18n.t('chat.created_banner_prefix')) || 'Сессия создана · слотов:') + ' ' + gm);
     // Persistence: opt-in. If the user ticked "remember me", enable() the
     // device (idempotent — first call generates the deviceKey) then save the
-    // session snapshot. Subsequent epoch bumps refresh the sessionKey via
-    // applyPeerPubKey. Store the ORIGINAL phrase (or the auto-seed if user
-    // didn't supply one) so the restore path can re-derive everything.
+    // session snapshot. The login record has no sender or pairwise keys.
     if (rememberMe && window.Nee2PPersist) {
       try {
         const enabledOk = await window.Nee2PPersist.enable();
         if (enabledOk) {
           const original = (phrase || '').trim().toLowerCase();
-          await persistSessionSnapshot(original, password, ttlMs);
+          await persistSessionSnapshot(original, password, ttlMs, r.expiresAt);
           setPersistEnabled(true);
         }
       } catch (e) { console.warn('persist on create failed:', e && e.message); }
@@ -2301,6 +2433,8 @@ function App() {
       return;
     }
     setBusy(false);
+    if (r.reason === 'cancelled') return;
+    if (r.reason === 'crypto-required') { setFlowError(tr('flow.crypto_required')); return; }
     if (!r.ok) {
       if (r.reason === 'locked') setScreen('locked');
       else setFlowError(tr('flow.join.check_phrase'));
@@ -2326,7 +2460,7 @@ function App() {
           // pasted a 32-char hash; in that case we store the hash itself,
           // because that's also a valid input on the JoinScreen.
           await persistSessionSnapshot(joinValue, password,
-            (r.expiresAt && r.createdAt) ? (r.expiresAt - r.createdAt) : 0);
+            (r.expiresAt && r.createdAt) ? (r.expiresAt - r.createdAt) : 0, r.expiresAt);
           setPersistEnabled(true);
         }
       } catch (e) { console.warn('persist on join failed:', e && e.message); }
@@ -2357,43 +2491,19 @@ function App() {
         expireSecAfterRead = optsOrReplyTo.ttlSecAfterRead;
       }
     }
-    // Encrypt with OUR sender key (group-chat default). Receivers look up the
-    // sender's cached SK by `from` and decrypt; fallback to legacy phrase-only
-    // if we never got an SK initialised (shouldn't happen after claim).
-    const sk = mySenderKeyRef.current;
-    if (!sk && !aesKeyRef.current) return;
-    // Wire-format refactor: encrypt a JSON wrapper `{text, time}` instead of
-    // the raw text so the relay no longer sees the HH:MM client clock (which
-    // leaks the sender's timezone). The receiver tries JSON.parse first and
-    // falls back to a plain string for legacy peers.
-    const time = nowHHMM();
-    const plaintextWrapped = JSON.stringify({ text: String(text == null ? '' : text), time });
-    let iv, ct;
-    let senderKeyEpoch = null;
-    if (sk) {
-      const enc = await Nee2PCrypto.encryptWithSenderKey(sk, plaintextWrapped);
-      iv = enc.iv; ct = enc.ct;
-      senderKeyEpoch = mySenderKeyEpochRef.current;
-    } else {
-      const enc = await Nee2PCrypto.encrypt(aesKeyRef.current, plaintextWrapped);
-      iv = enc.iv; ct = enc.ct;
-    }
-    const id = 'c' + Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
-    // Note: `time` is NOT sent in the envelope anymore — it lives inside the
-    // encrypted JSON. Server stamps its own `time` on receive for legacy peers.
-    const payload = { type: 'msg', iv, ct, id };
-    if (senderKeyEpoch !== null) payload.senderKeyEpoch = senderKeyEpoch;
-    if (replyTo) payload.replyTo = replyTo;
-    if (expireSecAfterRead) payload.expireSecAfterRead = expireSecAfterRead;
-    wsRef.current.send(payload);
-    const local = { id, side: mySlot, text, time };
-    if (replyTo) local.replyTo = replyTo;
-    if (expireSecAfterRead) {
-      local.expireSecAfterRead = expireSecAfterRead;
-      pendingSenderBurnRef.current.set(id, expireSecAfterRead);
-    }
-    local.at = Date.now();                  // client-side ingest ts (see ingestMessage)
+    const id = 'c' + crypto.randomUUID().replace(/-/g, '');
+    const local = { id, side: mySlot, text, time: nowHHMM(), at: Date.now(),
+      replyTo, expireSecAfterRead, delivery: 'queued' };
+    if (expireSecAfterRead) pendingSenderBurnRef.current.set(id, expireSecAfterRead);
+    outbox.current.set(id, { ...local });
     setMessages(prev => [...prev, local]);
+    flushOutbox();
+  };
+
+  const retryMessage = id => {
+    if (outbox.current.get(id)?.delivery !== 'failed') return;
+    markDelivery(id, 'queued');
+    flushOutbox();
   };
 
   // ─── WebRTC call: signalling out (owner: webrtc-calls) ───
@@ -2402,18 +2512,13 @@ function App() {
   const sendSignal = React.useCallback(async (payload) => {
     if (!wsRef.current) return;
     const sk = mySenderKeyRef.current;
-    if (!sk && !aesKeyRef.current) return;
-    let iv, ct, senderKeyEpoch = null;
-    const plaintext = JSON.stringify(payload || {});
+    if (!sk || !readyToDeliver()) return;
+    const client = wsRef.current;
+    const senderKeyEpoch = mySenderKeyEpochRef.current;
+    let iv, ct;
     try {
-      if (sk) {
-        const enc = await Nee2PCrypto.encryptWithSenderKey(sk, plaintext);
-        iv = enc.iv; ct = enc.ct;
-        senderKeyEpoch = mySenderKeyEpochRef.current;
-      } else {
-        const enc = await Nee2PCrypto.encrypt(aesKeyRef.current, plaintext);
-        iv = enc.iv; ct = enc.ct;
-      }
+      ({ iv, ct } = await Nee2PCrypto.encryptWithSenderKey(sk, JSON.stringify(payload || {})));
+      if (client !== wsRef.current || sk !== mySenderKeyRef.current) return;
     } catch (e) {
       console.warn('signal encrypt failed:', e && e.message);
       return;
@@ -2582,39 +2687,23 @@ function App() {
   //   envelopeMeta = {mime, size, kind, durationMs}  → server-visible
   //   privateMeta  = {name, thumb, waveform}         → encrypted inside ct
   //
-  // The bytes-iv and the text-iv are deliberately the SAME — the receiver
-  // re-uses {iv, key} to decrypt the downloaded blob ciphertext (see
-  // getBlobObjectURL). Reusing the iv across two messages under the same key
-  // would be catastrophic IF those plaintexts shared structure — here they
-  // don't (one is a small JSON wrapper, the other is arbitrary file bytes)
-  // AND the receiver knows which one to feed into AES-GCM based on whether
-  // we're decrypting the blob from /r/blob (bytes) or the msg envelope (JSON).
-  // The previous version also reused the iv this way; this refactor keeps
-  // the same trade-off but adds a real wrapper for blobs.
+  // File bytes and the private metadata envelope use independent fresh IVs.
   async function _encryptAndUploadBlob(rawBuf, extra) {
     if (!wsRef.current || !wsRef.current.uploadBlob) throw new Error('no-client');
+    const client = wsRef.current;
+    if (!readyToDeliver()) throw new Error('not-ready');
     const epoch = currentEpochRef.current;
     const u8 = rawBuf instanceof Uint8Array ? rawBuf : new Uint8Array(rawBuf);
-    let iv, ct;
-    let senderKeyEpoch = null;
-    let sessionKey = null;
-    if (mySenderKeyRef.current) {
-      // Import the sender key once for encryptBytes (which expects a CryptoKey).
-      sessionKey = await crypto.subtle.importKey(
-        'raw', mySenderKeyRef.current, { name: 'AES-GCM', length: 256 },
-        false, ['encrypt', 'decrypt']
-      );
-      ({ iv, ct } = await Nee2PCrypto.encryptBytes(sessionKey, u8));
-      senderKeyEpoch = mySenderKeyEpochRef.current;
-    } else if (aesKeyRef.current) {
-      sessionKey = aesKeyRef.current;
-      ({ iv, ct } = await Nee2PCrypto.encryptBytes(sessionKey, u8));
-    } else {
-      throw new Error('no-session-key');
-    }
-    const upRes = await wsRef.current.uploadBlob(ct, 'application/octet-stream');
+    const sk = mySenderKeyRef.current;
+    if (!sk) throw new Error('no-session-key');
+    const senderKeyEpoch = mySenderKeyEpochRef.current;
+    const sessionKey = await crypto.subtle.importKey('raw', sk, 'AES-GCM', false, ['encrypt']);
+    const {iv, ct} = await Nee2PCrypto.encryptBytes(sessionKey, u8);
+    if (client !== wsRef.current || epoch !== currentEpochRef.current) throw new Error('stale-session');
+    const upRes = await client.uploadBlob(ct, 'application/octet-stream');
+    if (client !== wsRef.current || epoch !== currentEpochRef.current) throw new Error('stale-session');
     if (!upRes || !upRes.ok) throw new Error((upRes && upRes.reason) || 'upload-failed');
-    const id = 'c' + Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
+    const id = 'c' + crypto.randomUUID().replace(/-/g, '');
     const time = nowHHMM();
     const ivB64 = Nee2PCrypto._b64(iv);
     // Split extras into envelope-visible vs encrypted-only.
@@ -2640,12 +2729,7 @@ function App() {
     // Use a FRESH iv for the wrapper ciphertext so we don't reuse `iv` (which
     // already encrypted the file bytes) under the same key on different
     // plaintext — that would break AES-GCM's CTR-mode confidentiality.
-    let wrapperEnc;
-    if (mySenderKeyRef.current && senderKeyEpoch !== null) {
-      wrapperEnc = await Nee2PCrypto.encryptWithSenderKey(mySenderKeyRef.current, wrapperPlain);
-    } else {
-      wrapperEnc = await Nee2PCrypto.encrypt(sessionKey, wrapperPlain);
-    }
+    const wrapperEnc = await Nee2PCrypto.encryptWithSenderKey(sk, wrapperPlain);
     // Envelope: relay sees iv=bytes-iv (so it/the receiver can find the blob
     // ciphertext), ct=wrapper ciphertext (which uses its own iv inside `wrapperEnc.iv`).
     // Receiver decrypts ct with wrapperEnc.iv and downloads blob bytes with
@@ -2655,16 +2739,17 @@ function App() {
       type: 'msg', iv: ivB64, ct: wrapperEnc.ct, ivCt: wrapperEnc.iv,
       id, epoch, blob: envelopeMeta,
     };
-    if (senderKeyEpoch !== null) payload.senderKeyEpoch = senderKeyEpoch;
-    wsRef.current.send(payload);
+    payload.senderKeyEpoch = senderKeyEpoch;
+    if (client !== wsRef.current || epoch !== currentEpochRef.current) throw new Error('stale-session');
+    outbox.current.set(id, { delivery: 'sending', packet: payload });
     // Local echo: keep the merged (envelope + private) meta so the bubble
     // renders the thumb/name/waveform immediately without round-tripping.
     const mergedBlob = { ...envelopeMeta, ...privateMeta };
     const local = {
-      id, side: mySlot, text: '', time,
+      id, side: mySlotRef.current, text: '', time, delivery: 'sending',
       at: Date.now(),                       // client-side ingest ts (see ingestMessage)
       blob: mergedBlob, _epoch: epoch, _iv: ivB64,
-      _senderKeyEpoch: senderKeyEpoch, _from: mySlot,
+      _senderKeyEpoch: senderKeyEpoch, _from: mySlotRef.current,
     };
     // Cache the *plaintext* bytes so local-echo can render instantly without
     // round-tripping through /r/blob. Bounded by the relay's 50MB/room cap
@@ -2676,6 +2761,7 @@ function App() {
       ownBlobBytesRef.current.delete(oldest);
     }
     setMessages(prev => [...prev, local]);
+    client.send(payload);
     return id;
   }
 
@@ -2815,7 +2901,8 @@ function App() {
 
   const deleteMessage = (id) => {
     if (!wsRef.current) return;
-    wsRef.current.send({ type: 'delete', id });
+    if (outbox.current.get(id)?.delivery !== 'queued') wsRef.current.send({ type: 'delete', id });
+    outbox.current.delete(id);
     setMessages(prev => prev.filter(m => m.id !== id));
     const t = burnTimersRef.current.get(id);
     if (t) { clearTimeout(t); burnTimersRef.current.delete(id); }
@@ -2904,7 +2991,7 @@ function App() {
     // group: find the highest-indexed msg in `messages` that every peer in
     // peerLastReadIds has read up to (or past).
     const myNum = mySlotRef.current;
-    const peers = Array.from(peerLastReadIds.keys()).filter(s => s !== myNum);
+    const peers = participants.filter(p => p.claimed && p.slot !== myNum).map(p => p.slot);
     if (peers.length === 0) return null;
     let best = null;
     let bestIdx = -1;
@@ -2920,7 +3007,7 @@ function App() {
       if (everyone) { best = id; bestIdx = i; break; }
     }
     return best;
-  }, [peerLastReadIds, messages, groupMax]);
+  }, [peerLastReadIds, messages, groupMax, participants]);
 
   // RECEIVER-side burn arming: when the tab becomes visible (or new TTL msgs
   // arrive while it's already visible), arm timers for any TTL msgs from the
@@ -2965,7 +3052,7 @@ function App() {
     if (groupMax === 2) {
       const occ = peerSlot === 0 ? slots.A : slots.B;
       if (!occ?.claimed) {
-        setChatBanner((window.Nee2Pi18n && window.Nee2Pi18n.t('chat.partner_not_logged_in')) || 'Партнёр ещё не вошёл по своему паролю. Сообщения сохранятся и придут ему при входе.');
+        setChatBanner(tr('chat.partner_not_logged_in'));
       } else if (!partnerOnline) {
         setChatBanner(tr('chat.banner.partner_offline'));
       } else {
@@ -2996,6 +3083,26 @@ function App() {
       break;
     case 'info':
       body = <InfoScreen palette={PALETTE} onBack={backToWelcome} />;
+      break;
+    case 'direct':
+      body = <section className="direct-form">
+        <button onClick={backToWelcome}>← {tr('common.back')}</button>
+        <h1>Direct P2P</h1>
+        <p>{tr('direct.instructions')}</p>
+        <input autoComplete="off" autoCapitalize="none" spellCheck={false} disabled={busy}
+          aria-label={tr('created.step1.title')} value={phrase} onChange={e=>setPhrase(e.target.value)} />
+        <div>
+          <button disabled={busy} onClick={generateSeed}>{tr('created.step1.random')}</button>
+          <button disabled={busy || !phrase} onClick={() => navigator.clipboard.writeText(phrase.trim()).catch(()=>{})}>
+            {tr('direct.copy')}
+          </button>
+        </div>
+        <p>{tr('mode.direct.desc')}</p>
+        {flowError && <p role="alert">{flowError}</p>}
+        <GlassButton palette={PALETTE} primary disabled={busy || !phrase.trim()} onClick={openDirectChat}>
+          {busy ? tr('direct.wait') : tr('join.connect')}
+        </GlassButton>
+      </section>;
       break;
     case 'created':
       body = <CreatedScreen palette={PALETTE}
@@ -3057,7 +3164,10 @@ function App() {
         peerLastReadId={peerLastReadIdAggregate}
         safetyFingerprint={safetyFingerprint}
         persistEnabled={persistEnabled && persistedRoomIdRef.current === roomIdRef.current}
-        onSend={sendMessage}
+        onSend={sendMessage} onRetry={retryMessage}
+        isDirect={connMode === 'direct'}
+        canAttach={canDeliver && connMode === 'relay'}
+        onEnablePush={connMode === 'relay' && window.Nee2PPush?.supported ? () => wsRef.current?.enablePush?.() : null}
         onDelete={deleteMessage}
         onMarkRead={markRead}
         onReact={sendReaction}
@@ -3080,9 +3190,8 @@ function App() {
         onToggleMute={toggleCallMute}
         onToggleSpeaker={toggleCallSpeaker}
         onBack={() => {
-          if (!confirm(tr('confirm.leave_chat'))) return;
-          cleanupConnection();
-          setScreen('welcome');
+          if (!confirm(tr(outbox.current.size ? 'chat.leave_pending' : connMode === 'direct' ? 'direct.leave' : 'confirm.leave_chat'))) return;
+          resetAll();
         }} banner={chatBanner === REKEY_BANNER_SENTINEL ? rekeyBannerText : chatBanner} blobError={blobError} />;
       break;
     case 'locked':
@@ -3106,6 +3215,13 @@ function App() {
     const last = lastConnectArgsRef.current;
     setFallbackInfo(null);
     if (!last) return;
+    if (last.opts?.directPhrase) {
+      // Do not silently submit a Direct secret to a relay or re-use old keys.
+      resetAll();
+      setConnMode(mode);
+      if (mode === 'direct') { setPhrase(last.opts.directPhrase); setScreen('direct'); }
+      return;
+    }
     if (wsRef.current) { try { wsRef.current.close(); } catch {} wsRef.current = null; }
     if (mode && mode !== connModeRef.current) {
       // Persist + sync the ref before connectAndClaim reads connModeRef.
@@ -3124,8 +3240,8 @@ function App() {
   const onFallbackCancel     = React.useCallback(() => { setFallbackInfo(null); }, []);
 
   return (
-    <div className="app-frame">
-      <GradientMesh palette={PALETTE} intensity={0.85} variant={screen === 'chat' ? 'chat' : 'home'} />
+    <div className={'app-frame frame-' + screen}>
+      {screen !== 'welcome' && <GradientMesh palette={PALETTE} intensity={0.55} variant={screen === 'chat' ? 'chat' : 'home'} />}
       <div style={{ position: 'relative', height: '100%', zIndex: 1 }} data-screen={screen}>
         {body}
       </div>

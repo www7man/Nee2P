@@ -237,11 +237,11 @@ const DEFAULT_GROUP_MAX = 2;
 const MAX_GROUP_MAX = 8;
 
 // ─── encrypted blob storage (images / files / voice) ────────
-// Per-blob ≤ 5 MB; per-room rolling cap 50 MB (LRU evict); relay-wide cap
-// 200 MB → 507. Bytes are pure ciphertext as far as the relay is concerned —
+// File limit is on plaintext. AES-GCM adds a 16-byte authentication tag.
+// Per-room and relay-wide budgets count ciphertext. Bytes are pure ciphertext as far as the relay is concerned —
 // the AES-GCM IV + tag live inside the corresponding msg envelope.
-const MAX_BLOB_BYTES   = 250 * 1024 * 1024;
-const MAX_ROOM_BLOB_BYTES  = 500 * 1024 * 1024;
+const MAX_BLOB_BYTES   = 250 * 1024 * 1024 + 16;
+const MAX_ROOM_BLOB_BYTES  = 2 * MAX_BLOB_BYTES;
 const MAX_RELAY_BLOB_BYTES = 1024 * 1024 * 1024;
 let RELAY_BLOB_BYTES = 0;
 
@@ -382,7 +382,7 @@ class Room {
     const now = Date.now();
     for (const s of this.sockets) if (s.slot === slotNum) return true;
     for (const sess of this.sessions.values()) {
-      if (sess.slot === slotNum && (now - sess.lastSeen) < SESSION_IDLE_MS) return true;
+      if (sess.slot === slotNum && sess.wasOnline && (now - sess.lastSeen) < SESSION_IDLE_MS) return true;
     }
     return false;
   }
@@ -426,6 +426,7 @@ function destroyRoom(id) {
   for (const sess of room.sessions.values()) {
     tokenIndex.delete(sess.token);
     pushEvent(sess, { type: 'room-expired' });
+    if (sess.streamRes && !sess.streamRes.writableEnded) sess.streamRes.end();
   }
   // Reclaim blob bytes from the relay-wide counter so a churn of rooms doesn't
   // leave the global cap permanently inflated.
@@ -467,73 +468,15 @@ function pushEvent(session, event) {
     const events = session.pendingEvents.splice(0);
     w.resolve(events);
   }
-  // Web Push fallback: peer's tab has no live stream → poke them with a
-  // generic notification. The relay only sees ciphertext — we forward the
-  // original encrypted msg envelope so a persistence-enabled SW can unwrap
-  // and decrypt the body locally with the IndexedDB-cached session key.
   if (event && event.type === 'msg' && !session.streamRes && session.pushSubscription) {
-    fireWebPush(session, event).catch(() => {});
+    fireWebPush(session).catch(() => {});
   }
 }
 
-async function fireWebPush(session, msgEvent) {
+async function fireWebPush(session) {
   if (!session.pushSubscription) return;
-  // FIX 6: use a stable per-session random tag instead of leaking the roomId
-  // prefix. The push provider sees this tag and could otherwise correlate
-  // notifications across the same session. `pushTag` is set at subscribe time
-  // (crypto-random 12 hex chars); fall back to 'nee2p' for legacy sessions.
-  //
-  // Preview-decryption pipeline:
-  // We forward the encrypted msg envelope inside `enc`. The push provider's
-  // outer ciphertext (web-push sealed to subscription.p256dh+auth) wraps this
-  // entire JSON; the SW unwraps the outer, then if it finds a cached
-  // sessionKey for `enc.roomId` in IndexedDB, decrypts `enc.ct` with `enc.iv`
-  // to show a real message preview. If anything is missing/stale, the SW
-  // falls back to `body`. The relay still cannot read plaintext.
-  //
-  // Web Push payload ceiling: most providers enforce ~4KB encrypted, which
-  // works out to ~3KB plaintext after AES-128-GCM + sealed-box overhead. If
-  // the encrypted msg (ct + ivCt) won't fit, drop `enc` and ship the generic
-  // body — the receiver will still see "новое сообщение" and the unread badge.
-  const PAYLOAD_CEILING = 3000;
-  const base = {
-    title: 'Nee2P.',
-    body: 'новое сообщение',
-    tag: session.pushTag || 'nee2p',
-    url: '/2Pee/',
-  };
-  let payload;
-  if (msgEvent && typeof msgEvent.iv === 'string' && typeof msgEvent.ct === 'string') {
-    const enc = {
-      roomId: session.roomId,
-      iv: msgEvent.iv,
-      ct: msgEvent.ct,
-      from: msgEvent.from,
-      epoch: msgEvent.epoch,
-      time: msgEvent.time,
-      id: msgEvent.id,
-    };
-    // ivCt only present for blob bubbles (separate AES-GCM payload carrying
-    // time + private blobMeta — see handleOne()).
-    if (typeof msgEvent.ivCt === 'string') enc.ivCt = msgEvent.ivCt;
-    if (msgEvent.blob && typeof msgEvent.blob === 'object') {
-      enc.blob = {
-        blobId:     msgEvent.blob.blobId,
-        mime:       msgEvent.blob.mime,
-        size:       msgEvent.blob.size,
-        kind:       msgEvent.blob.kind,
-        durationMs: msgEvent.blob.durationMs,
-      };
-    }
-    const withEnc = JSON.stringify({ ...base, enc });
-    if (Buffer.byteLength(withEnc, 'utf8') <= PAYLOAD_CEILING) {
-      payload = withEnc;
-    } else {
-      payload = JSON.stringify(base);
-    }
-  } else {
-    payload = JSON.stringify(base);
-  }
+  // Only notify the device that a message arrived. No room-specific data.
+  const payload = JSON.stringify({ title: 'Nee2P', body: 'New message' });
   try {
     // FIX 4: cap the push round-trip at 5s. The web-push lib will otherwise
     // hang indefinitely on a stalled provider (FCM/APNs/Mozilla autopush) and
@@ -673,6 +616,15 @@ function performClaim(roomId, m) {
       room.slots[restored].kemPubKey = kemPubKeyB64;
       if (!pubKeyChanged) { room.epoch += 1; pubKeyChanged = true; }
     }
+    // Only the new client holds the private keys for this slot. Retire
+    // stale streams, including tabs that vanished without a leave request.
+    if (pubKeyChanged) {
+      for (const old of room.sessions.values()) {
+        if (old.slot !== restored) continue;
+        pushEvent(old, {type:'session-replaced'});
+        handleSessionGone(old, room, false);
+      }
+    }
     return {
       result: {
         type: 'claim-result', ok: true,
@@ -783,8 +735,24 @@ function broadcastPubKeyChange(room) {
 }
 
 // ─── HTTP server: static files + /r/* endpoints ─────────────
+// Publish only the browser distribution, even when running in a working tree.
+const PUBLIC_FILES = new Set([
+  'index.html', 'admin.html', 'probe.html', 'trust.html', 'updates.html',
+  'fastfile/receiver.html', 'fastfile/sender.html', 'lite/nee2p-lite.html',
+  'shell.css', 'manifest.json', 'icons/icon-192.png', 'icons/icon-512.png',
+  'crypto.js', 'http-client.js', 'i18n.js', 'md5.js', 'net-probe.js', 'p2p-session.js',
+  'persistence.js', 'push.js', 'qrcode.min.js', 'sw.js', 'tracker-rendezvous.js',
+  'transport.js', 'version.js', 'webrtc.js', 'ws-client.js',
+  'nee2p-ui.jsx', 'nee2p-app.jsx', 'nee2p-screens.jsx',
+  'vendor/argon2-bundled.min.js', 'vendor/babel.min.js', 'vendor/bip39-en.js',
+  'vendor/mlkem.bundle.mjs', 'vendor/noble-ed25519.bundle.mjs', 'vendor/qrcode.min.js',
+  'vendor/react-dom.production.min.js', 'vendor/react.production.min.js',
+]);
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); }
+  catch { res.writeHead(400); return res.end(); }
   // Strip /2Pee/ subpath prefix so the server works both when accessed
   // directly (localhost:9787/) and behind a proxy that keeps the prefix
   // (letsmaketelegramgreatagain.com/2Pee/).
@@ -844,11 +812,9 @@ const server = http.createServer((req, res) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.writeHead(405); return res.end('Method not allowed');
   }
-  let urlPath = decodeURIComponent(p);
-  if (urlPath === '/') urlPath = '/index.html';
-  const safe = path.normalize(urlPath).replace(/^[/\\]+/, '');
-  const filePath = path.join(ROOT, safe);
-  if (!filePath.startsWith(ROOT)) { res.writeHead(403); return res.end('Forbidden'); }
+  const file = p === '/' ? 'index.html' : p.slice(1);
+  if (!PUBLIC_FILES.has(file)) { res.writeHead(404); return res.end('Not found'); }
+  const filePath = path.join(ROOT, file);
   fs.stat(filePath, (err, stat) => {
     if (err || !stat.isFile()) { res.writeHead(404); return res.end('Not found'); }
     const ext = path.extname(filePath).toLowerCase();
@@ -929,6 +895,9 @@ async function handleClaim(req, res) {
 
   const slotId = toSlotId(out.slot, out.room.groupMax);
 
+  // Rotate keys before reporting a slot online. Otherwise an existing peer
+  // can flush its queue with a key that the returning user no longer has.
+  if (out.pubKeyChanged) broadcastPubKeyChange(out.room);
   // tell peers a slot is now online + (maybe) state changed
   broadcastAll(out.room,
     { type: 'peer-state', slots: out.room.occupants(), paired: out.room.isPaired() },
@@ -939,13 +908,6 @@ async function handleClaim(req, res) {
   if (out.justPaired) {
     broadcastAll(out.room, { type: 'paired', pairedAt: out.room.pairedAt }, null);
   }
-  // Forward-secrecy: if THIS claim brought a new (or different) pubKey, push
-  // peer-pubkey events to ALL sides so they can derive the new pairwise key
-  // (and re-distribute their sender keys for the new epoch).
-  if (out.pubKeyChanged) {
-    broadcastPubKeyChange(out.room);
-  }
-
   // ── FIX: inform the new joiner about peers that are ALREADY online. ──
   // The `broadcastAll(peer-online, except: {token})` above tells *others*
   // that THIS slot just came online — but the joiner itself receives no
@@ -1006,7 +968,7 @@ async function handleNotePut(req, res) {
   try { body = await readBody(req); } catch { return sendJSON(res, 400, { ok: false, reason: 'bad-body' }); }
 
   const id = body.id;
-  if (!id || !/^[a-f0-9]{64}$/.test(id)) return sendJSON(res, 400, { ok: false, reason: 'bad-id' });
+  if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) return sendJSON(res, 400, { ok: false, reason: 'bad-id' });
   if (typeof body.iv !== 'string' || !/^[A-Za-z0-9+/=]{16,32}$/.test(body.iv)) return sendJSON(res, 400, { ok: false, reason: 'bad-iv' });
   const ct = String(body.ct || '');
   if (!ct || ct.length > MAX_NOTE_BYTES) return sendJSON(res, 413, { ok: false, reason: 'note-too-large' });
@@ -1026,7 +988,11 @@ async function handleNotePut(req, res) {
     return sendJSON(res, 400, { ok: false, reason: 'bad-policy' });
   }
 
-  if (notes.size >= MAX_NOTES && !notes.has(id)) {
+  const existing = notes.get(id);
+  if (existing && existing.expiresAt > Date.now()) {
+    return sendJSON(res, 409, { ok: false, reason: 'code-in-use' });
+  }
+  if (!existing && notes.size >= MAX_NOTES) {
     return sendJSON(res, 507, { ok: false, reason: 'notes-full' });
   }
 
@@ -1039,7 +1005,7 @@ async function handleNoteGet(req, res) {
   let body;
   try { body = await readBody(req); } catch { return sendJSON(res, 400, { ok: false, reason: 'bad-body' }); }
   const id = body.id;
-  if (!id || !/^[a-f0-9]{64}$/.test(id)) return sendJSON(res, 400, { ok: false, reason: 'bad-id' });
+  if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) return sendJSON(res, 400, { ok: false, reason: 'bad-id' });
 
   const n = notes.get(id);
   if (!n) return sendJSON(res, 200, { ok: false, reason: 'not-found' });
@@ -1062,6 +1028,9 @@ async function handleNoteGet(req, res) {
   return sendJSON(res, 200, out);
 }
 
+const CHAT_EVENTS = new Set(['msg', 'typing', 'key-req', 'delete', 'read',
+  'kem-ct', 'react', 'sender-key', 'signal']);
+
 async function handleSend(req, res) {
   let body;
   try { body = await readBody(req); } catch { return sendJSON(res, 400, { ok: false, reason: 'bad-body' }); }
@@ -1078,23 +1047,21 @@ async function handleSend(req, res) {
   // throttles parallel PUTs aggressively, so batching is much faster than
   // a one-PUT-per-message stream.
   if (Array.isArray(body.items)) {
-    const ids = [];
+    const ids = [], errors = [];
     for (const it of body.items) {
       if (!it || typeof it.type !== 'string') continue;
       const r = handleOne(sess, room, it);
-      // Batch path stays lenient: skip individual validation errors so one bad
-      // item doesn't poison a coalesced burst. Real per-item error reporting
-      // would need its own response shape; clients that need surfaced errors
-      // can send single-item requests.
-      if (r && typeof r === 'object' && r.error) continue;
+      if (r && typeof r === 'object' && r.error) {
+        if (it.type === 'msg') errors.push({ id: it.id, reason: r.error });
+        continue;
+      }
       if (r) ids.push(r);
     }
-    return sendJSON(res, 200, { ok: true, ids });
+    return sendJSON(res, 200, { ok: true, ids, errors });
   }
 
   const t = body.type;
-  if (t === 'msg' || t === 'typing' || t === 'key-req' || t === 'delete' || t === 'read' ||
-      t === 'kem-ct' || t === 'react' || t === 'sender-key' || t === 'signal') {
+  if (CHAT_EVENTS.has(t)) {
     const r = handleOne(sess, room, body);
     // CRIT-2: surface validation failures to the client instead of returning
     // {ok:true, id:null} (which the sender used to display as "delivered").
@@ -1110,7 +1077,10 @@ async function handleSend(req, res) {
     return sendJSON(res, 200, { ok: true });
   }
 
-  if (t === 'leave') { return sendJSON(res, 200, { ok: true }); }
+  if (t === 'leave') {
+    handleSessionGone(sess, room, true);
+    return sendJSON(res, 200, { ok: true });
+  }
 
   sendJSON(res, 400, { ok: false, reason: 'unknown-type' });
 }
@@ -1142,6 +1112,16 @@ function handleOne(sess, room, item) {
       id = item.id;
     } else {
       id = crypto.randomBytes(8).toString('hex');
+    }
+    // A response can be lost after a successful write. A retry of the
+    // same envelope acknowledges the original without a second broadcast.
+    const prior = room.history.find(x => x.id === id);
+    if (prior) {
+      if (prior.from === mySlotId && prior.ct === item.ct && prior.iv === item.iv) return id;
+      return { error: 'duplicate_id' };
+    }
+    if (Number.isInteger(item.epoch) && item.epoch !== room.epoch) {
+      return { error: 'stale_epoch' };
     }
     // Tag with the room's current FS epoch so the client can pick the right
     // session key when it sees the item later (via msg event OR via batch on
@@ -1401,7 +1381,8 @@ setInterval(() => {
 function handleSessionGone(sess, room, notify) {
   room.sessions.delete(sess.token);
   tokenIndex.delete(sess.token);
-  if (notify && !room.isSlotOnline(sess.slot)) {
+  if (sess.streamRes && !sess.streamRes.writableEnded) sess.streamRes.end();
+  if (notify && sess.wasOnline && !room.isSlotOnline(sess.slot)) {
     broadcastAll(room, {
       type: 'peer-online',
       peer: toSlotId(sess.slot, room.groupMax),
@@ -1455,7 +1436,7 @@ function handleStream(req, res, url) {
   if (!token) return sendJSON(res, 400, { ok: false, reason: 'no-token' });
   const entry = tokenIndex.get(token);
   if (!entry) return sendJSON(res, 401, { ok: false, reason: 'bad-token' });
-  const { sess } = entry;
+  const { sess, room } = entry;
   sess.lastSeen = Date.now();
 
   // Per-IP SSE stream cap (see MAX_STREAMS_PER_IP block). /r/stream bypasses
@@ -1505,6 +1486,12 @@ function handleStream(req, res, url) {
   // (Stale-stream eviction already happened above, before the cap check,
   // so the IP counter stays in sync with the actual number of live streams.)
   sess.streamRes = res;
+  if (!sess.wasOnline) {
+    sess.wasOnline = true;
+    broadcastToOthers(room, sess.slot, {
+      type:'peer-online', peer:toSlotId(sess.slot, room.groupMax), online:true,
+    });
+  }
 
   // keepalive comment line every 20s so CDN / Caddy don't time the idle out
   const heartbeat = setInterval(() => {
@@ -1519,7 +1506,17 @@ function handleStream(req, res, url) {
     if (closed) return;
     closed = true;
     clearInterval(heartbeat);
-    if (sess.streamRes === res) sess.streamRes = null;
+    if (sess.streamRes === res) {
+      sess.streamRes = null;
+      sess.wasOnline = false;
+      // A broken stream may reconnect with the same token. Until then, let
+      // the other browser hold its draft rather than sending to a dead tab.
+      if (tokenIndex.has(token) && !room.isSlotOnline(sess.slot)) {
+        broadcastToOthers(room, sess.slot, {
+          type:'peer-online', peer:toSlotId(sess.slot, room.groupMax), online:false,
+        });
+      }
+    }
     // If the eviction-block above already decremented this stream's IP slot
     // (because a newer stream displaced us), skip the second decrement here.
     if (res.__nee2pIpDecremented) return;
@@ -1862,13 +1859,6 @@ async function handlePushSubscribe(req, res) {
   const entry = tokenIndex.get(token);
   if (!entry) return sendJSON(res, 401, { ok: false, reason: 'bad-token' });
   entry.sess.pushSubscription = sub;
-  // FIX 6: assign a stable random tag for this session if we haven't already.
-  // Keeps the push provider from correlating notifications via roomId prefix.
-  // Kept across re-subscribes within the same session so legitimate iOS-style
-  // notification replacement still works.
-  if (!entry.sess.pushTag) {
-    entry.sess.pushTag = crypto.randomBytes(6).toString('hex');
-  }
   sendJSON(res, 200, { ok: true });
 }
 
@@ -2006,7 +1996,9 @@ function handleBlobGet(req, res, url, p) {
 const wss = new WebSocketServer({ noServer: true });
 
 server.on('upgrade', (req, socket, head) => {
-  const url = new URL(req.url, `http://${req.headers.host}`);
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); }
+  catch { socket.destroy(); return; }
   if (url.pathname.startsWith('/2Pee/')) url.pathname = url.pathname.slice(5) || '/';
   if (url.pathname !== '/ws') { socket.destroy(); return; }
   const roomId = url.searchParams.get('room');
@@ -2041,6 +2033,7 @@ server.on('upgrade', (req, socket, head) => {
         safeSend(out.result);
         if (out.batch && out.batch.length) safeSend({ type: 'msg-batch', items: out.batch });
         const mySlotId = toSlotId(mySlot, myRoom.groupMax);
+        if (out.pubKeyChanged) broadcastPubKeyChange(myRoom);
         broadcastAll(myRoom, {
           type: 'peer-state', slots: myRoom.occupants(), paired: myRoom.isPaired(),
         }, { ws });
@@ -2064,9 +2057,6 @@ server.on('upgrade', (req, socket, head) => {
         } else if (myRoom.isPaired()) {
           safeSend({ type: 'paired', pairedAt: myRoom.pairedAt });
         }
-        if (out.pubKeyChanged) {
-          broadcastPubKeyChange(myRoom);
-        }
         return;
       }
 
@@ -2074,9 +2064,7 @@ server.on('upgrade', (req, socket, head) => {
 
       // Funnel everything else through handleOne so behaviour matches the
       // HTTP path exactly (one source of truth for fan-out semantics).
-      if (m.type === 'msg' || m.type === 'typing' || m.type === 'delete' ||
-          m.type === 'read' || m.type === 'kem-ct' || m.type === 'react' ||
-          m.type === 'sender-key' || m.type === 'signal') {
+      if (CHAT_EVENTS.has(m.type)) {
         // Build a fake "sess" shim so handleOne can reach our slot number.
         const sessShim = { slot: mySlot };
         const r = handleOne(sessShim, myRoom, m);
@@ -2084,7 +2072,7 @@ server.on('upgrade', (req, socket, head) => {
         // correlation id when provided (`cid`) so a paired send/error is
         // unambiguous; otherwise the type alone scopes the error.
         if (r && typeof r === 'object' && r.error) {
-          const errEv = { type: 'send-error', reason: r.error, of: m.type };
+          const errEv = { type: 'send-error', reason: r.error, of: m.type, id: m.id };
           if (typeof m.cid === 'string' || typeof m.cid === 'number') errEv.cid = m.cid;
           safeSend(errEv);
           return;
@@ -2121,27 +2109,17 @@ setInterval(() => {
   }
   for (const [id, room] of rooms) {
     if (room.expiresAt <= now) { destroyRoom(id); continue; }
-    // session sweep
-    const slotStillOnlineBefore = room.slots.map((_, i) => room.isSlotOnline(i));
-    for (const [tok, sess] of room.sessions) {
-      if (now - sess.lastSeen > SESSION_IDLE_MS) {
-        // session is dead
-        room.sessions.delete(tok);
-        tokenIndex.delete(tok);
-        if (sess.pollWaiter) {
-          clearTimeout(sess.pollWaiter.timeout);
-          sess.pollWaiter.resolve([]);
-        }
-      }
+    // An already idle session is excluded by isSlotOnline() even before
+    // deletion, so comparing that value before/after deletion misses logout.
+    const expiredSlots = new Set();
+    for (const sess of room.sessions.values()) {
+      if (now - sess.lastSeen <= SESSION_IDLE_MS) continue;
+      if (sess.wasOnline) expiredSlots.add(sess.slot);
+      handleSessionGone(sess, room, false);
     }
-    for (let i = 0; i < room.slots.length; i++) {
-      const isOnlineNow = room.isSlotOnline(i);
-      if (slotStillOnlineBefore[i] && !isOnlineNow) {
-        broadcastAll(room, {
-          type: 'peer-online',
-          peer: toSlotId(i, room.groupMax),
-          online: false,
-        }, null);
+    for (const slot of expiredSlots) {
+      if (!room.isSlotOnline(slot)) {
+        broadcastAll(room, {type:'peer-online', peer:toSlotId(slot, room.groupMax), online:false}, null);
       }
     }
   }

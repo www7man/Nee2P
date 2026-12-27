@@ -5,16 +5,9 @@
 //   • The deviceKey is an AES-GCM-256 CryptoKey created with extractable=false
 //     and stays in this origin's IndexedDB. The browser refuses to export the
 //     raw bytes. Phrase + password are wrapped under it (AES-GCM, per-record
-//     IV) before being written; sessionKey is also non-extractable.
-//   • An attacker with PHYSICAL or ADMIN access to the browser profile can
-//     still mount our origin's JS and call Nee2PPersist.load(), so they can
-//     read the room state. The deviceKey only prevents:
-//       — trivial dump of phrase/pw from the profile directory,
-//       — cross-origin XSS (because key is bound to this origin), and
-//       — extension code that lacks WebCrypto access to our DB.
-//   • Sensitive bits (phrase + password) are encrypted UNDER deviceKey because
-//     they enable rejoining the room after `expiresAt` (whereas sessionKey
-//     alone only decrypts live-history relayed within the current epoch).
+//     IV) before being written. Traffic keys are never saved or restored.
+//   • Code running in this browser origin can use the device key. Anyone
+//     who can access this profile may be able to reopen remembered rooms.
 //   • Default behaviour is unchanged — persistence is opt-in. Call enable()
 //     once per device to opt in; disable() wipes EVERYTHING (deviceKey and
 //     every stored session) and brings the device back to ephemeral mode.
@@ -24,18 +17,14 @@
 //   stores:
 //     'sessions' — keyPath: 'roomId' (md5 hex, 32 chars). Record shape:
 //        { roomId, slot, phrase: {iv,ct}, password: {iv,ct},
-//          sessionKey: CryptoKey (non-extractable, AES-GCM, current epoch),
 //          epoch, groupMax, ttlMs, expiresAt, updatedAt }
-//        IndexedDB's structured clone supports CryptoKey directly — the SW
-//        can read it back and call crypto.subtle.decrypt() against push
-//        payloads without round-tripping through raw bytes.
 //     '_meta'    — { key: 'deviceKey', value: CryptoKey }
 //
 // API surface (window.Nee2PPersist):
 //   isEnabled()                                       → boolean
 //   enable()                                          → void  (idempotent)
 //   disable()                                         → void  (nukes everything)
-//   save({roomId, slot, phrase, password, sessionKey,
+//   save({roomId, slot, phrase, password,
 //         epoch, groupMax, ttlMs, expiresAt})         → bool
 //   load(roomId)                                      → record | null
 //                                                       (phrase + password
@@ -191,10 +180,6 @@
       slot:       typeof rec.slot === 'number' ? rec.slot : 0,
       phrase:     phraseEnv,           // {iv: base64, ct: base64}
       password:   passwordEnv,         // {iv: base64, ct: base64}
-      // sessionKey is the CryptoKey from epochKeysRef — IndexedDB structured-
-      // clones CryptoKeys directly, so we can just stash it. If the caller
-      // didn't pass one (e.g. very early in the handshake) we drop the field.
-      sessionKey: rec.sessionKey instanceof CryptoKey ? rec.sessionKey : null,
       epoch:      typeof rec.epoch === 'number' ? rec.epoch : 0,
       groupMax:   typeof rec.groupMax === 'number' ? rec.groupMax : 2,
       ttlMs:      typeof rec.ttlMs === 'number' ? rec.ttlMs : 0,
@@ -216,7 +201,7 @@
     const raw = await withStore(STORE_SES, 'readonly', async (s) => {
       return await asPromise(s.get(String(roomId)));
     });
-    if (!raw) return null;
+    if (!raw || (raw.expiresAt && raw.expiresAt <= Date.now())) return null;
     let phrase = '', password = '';
     try {
       if (raw.phrase && raw.phrase.iv && raw.phrase.ct) {
@@ -236,7 +221,6 @@
       roomId:     raw.roomId,
       slot:       raw.slot,
       phrase, password,
-      sessionKey: raw.sessionKey || null,
       epoch:      raw.epoch || 0,
       groupMax:   raw.groupMax || 2,
       ttlMs:      raw.ttlMs || 0,
@@ -249,7 +233,9 @@
     const out = [];
     const dk = await _readDeviceKey();
     if (!dk) return out;
-    await withStore(STORE_SES, 'readonly', async (s) => {
+    // Strip the obsolete traffic key from pre-0.9.33 opt-in records, without
+    // touching the login fields or changing the database version for old tabs.
+    await withStore(STORE_SES, 'readwrite', async (s) => {
       return await new Promise((resolve) => {
         const req = s.openCursor();
         req.onsuccess = () => {
@@ -257,6 +243,10 @@
           if (!cur) return resolve();
           const v = cur.value;
           if (v && v.roomId) {
+            if ('sessionKey' in v) {
+              delete v.sessionKey;
+              cur.update(v);
+            }
             out.push({
               roomId:    v.roomId,
               slot:      v.slot || 0,

@@ -13,3 +13,4 @@ SECURITY.md
 docs/
 tools/
 lite/
+--no-xattr

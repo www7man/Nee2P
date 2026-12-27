@@ -6,8 +6,8 @@ const PALETTES = {
            accent: 'linear-gradient(180deg,#ffffff 0%,#cdcdd6 100%)',
            glow: 'rgba(255,255,255,0.18)', text: '#0a0a10' },
   steel: { a: '#7a9adf', b: '#3c5b9c', c: '#2a3d6a',
-           accent: 'linear-gradient(180deg,#8eb0ff 0%,#4262b8 100%)',
-           glow: 'rgba(122,154,223,0.32)', text: '#ffffff' },
+           accent: 'linear-gradient(135deg,#4d68bd,#394c9a)',
+           glow: 'rgba(75,101,191,0.2)', text: '#ffffff' },
   amber: { a: '#e0a060', b: '#a05f24', c: '#5a3520',
            accent: 'linear-gradient(180deg,#f0b878 0%,#a85f24 100%)',
            glow: 'rgba(224,160,96,0.32)', text: '#ffffff' },
@@ -24,7 +24,7 @@ function GradientMesh({ palette = 'mono', intensity = 1, variant = 'home' }) {
   return (
     <div style={{ position: 'absolute', inset: 0, overflow: 'hidden', background: '#06050c', zIndex: 0 }}>
       <div style={{ position: 'absolute', inset: 0,
-        background: 'radial-gradient(120% 80% at 50% 0%, #14141c 0%, #06060a 60%)' }} />
+        background: 'var(--night)' }} />
 
       <div style={{
         position: 'absolute', width: 380, height: 380, borderRadius: '50%',
@@ -87,12 +87,8 @@ function Glass({ children, style = {}, radius = 28, padding = 20, strong = false
         position: 'absolute', inset: 0, borderRadius: radius,
         backdropFilter: 'blur(28px) saturate(180%)',
         WebkitBackdropFilter: 'blur(28px) saturate(180%)',
-        background: strong
-          ? 'linear-gradient(135deg, rgba(255,255,255,0.10) 0%, rgba(255,255,255,0.04) 100%)'
-          : 'linear-gradient(135deg, rgba(255,255,255,0.06) 0%, rgba(255,255,255,0.02) 100%)',
-        boxShadow: glow
-          ? `inset 0 1px 0 rgba(255,255,255,0.18), inset 0 -1px 0 rgba(255,255,255,0.04), 0 20px 60px ${glow}, 0 0 0 0.5px rgba(255,255,255,0.10)`
-          : 'inset 0 1px 0 rgba(255,255,255,0.14), inset 0 -1px 0 rgba(255,255,255,0.03), 0 8px 32px rgba(0,0,0,0.35), 0 0 0 0.5px rgba(255,255,255,0.08)',
+        background: strong ? 'var(--lens), #a8caff0b' : 'var(--lens)',
+        boxShadow: glow ? `var(--rim), 0 20px 60px ${glow}` : 'var(--rim)',
       }} />
       <div style={{
         position: 'absolute', top: 0, left: '14%', right: '14%', height: 1,
@@ -111,7 +107,9 @@ function GlassButton({ children, primary = false, palette = 'mono', onClick, ico
   const primaryColor = p.text || '#fff';
   return (
     <button
-      onClick={disabled ? undefined : onClick}
+      className={primary ? 'glass-action primary' : 'glass-action'}
+      disabled={disabled}
+      onClick={onClick}
       onMouseEnter={() => setHover(true)}
       onMouseLeave={() => { setHover(false); setPressed(false); }}
       onMouseDown={() => setPressed(true)}
@@ -127,7 +125,7 @@ function GlassButton({ children, primary = false, palette = 'mono', onClick, ico
         ...style,
       }}>
       <div style={{
-        position: 'absolute', inset: 0, borderRadius: 22,
+        position: 'absolute', inset: 0, borderRadius: 'inherit',
         background: primary ? p.accent : 'rgba(255,255,255,0.06)',
         backdropFilter: primary ? 'none' : 'blur(24px) saturate(180%)',
         WebkitBackdropFilter: primary ? 'none' : 'blur(24px) saturate(180%)',

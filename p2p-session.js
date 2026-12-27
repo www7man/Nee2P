@@ -287,10 +287,13 @@
 
     _wireDc() {
       this.dc.binaryType = 'arraybuffer';
+      // An ordered channel does not serialize asynchronous key generation.
+      // Queue incoming frames behind our hello and the previous decrypt.
+      let chain = Promise.resolve();
       this.dc.onopen = () => {
         this._log('webrtc', 'DataChannel open', 'ok');
         this._setPhase('handshake');
-        this._startPqHandshake();
+        chain = this._startPqHandshake();
       };
       this.dc.onclose = () => {
         this._log('webrtc', 'DataChannel closed');
@@ -299,7 +302,11 @@
           try { this.onClose('dc-close'); } catch {}
         }
       };
-      this.dc.onmessage = (evt) => this._onDcMessage(evt.data);
+      this.dc.onmessage = evt => {
+        chain = chain.then(() => {
+          if (this.phase !== 'closed' && this.phase !== 'failed') return this._onDcMessage(evt.data);
+        }).catch(() => this._setPhase('failed'));
+      };
     }
 
     // ─── PQ handshake over the DataChannel ──────────────────────────────
@@ -376,7 +383,7 @@
         return;
       }
 
-      if (msg.t === 'kem') {
+      if (msg.t === 'kem' && this.handshakeState === 'sent-kem') {
         try {
           const ct = binStrToBytes(msg.ct);
           this._ssReceiver = await C.kemDecapsulate(this._mlkem.priv, ct);
@@ -389,14 +396,14 @@
         return;
       }
 
-      if (msg.t === 'ready') {
+      if (msg.t === 'ready' && this.sessionKey && this.handshakeState === 'sent-ready') {
         this.handshakeState = 'ready';
         this._setPhase('ready');
         this._log('handshake', 'peer ready, channel unlocked', 'ok');
         return;
       }
 
-      if (msg.t === 'msg' && this.sessionKey) {
+      if (msg.t === 'msg' && this.sessionKey && this.handshakeState === 'ready') {
         try {
           const iv = binStrToBytes(msg.iv);
           const ct = binStrToBytes(msg.ct);
@@ -417,18 +424,25 @@
       if (!this._ssEcdh || !this._ssSender || !this._ssReceiver) return;
       if (this.sessionKey) return;
 
-      // IKM = ECDH || ssSender || ssReceiver || PSK
-      const ikm = new Uint8Array(
-        this._ssEcdh.length + this._ssSender.length + this._ssReceiver.length + this.psk.length
-      );
+      // Both sides must concatenate secrets in the same wire order.
+      const [first, second] = this.isInitiator
+        ? [this._ssSender, this._ssReceiver] : [this._ssReceiver, this._ssSender];
+      const ikm = new Uint8Array(this._ssEcdh.length + first.length + second.length + this.psk.length);
       let off = 0;
-      ikm.set(this._ssEcdh, off);    off += this._ssEcdh.length;
-      ikm.set(this._ssSender, off);  off += this._ssSender.length;
-      ikm.set(this._ssReceiver, off); off += this._ssReceiver.length;
-      ikm.set(this.psk, off);
+      for (const part of [this._ssEcdh, first, second, this.psk]) {
+        ikm.set(part, off);
+        off += part.length;
+      }
 
       const rawKey = await g.Nee2PCrypto.hkdf(ikm, this.psk /* salt */, 'nee2p-lite.v1.session', 32);
       this.sessionKey = await importAesKey(rawKey);
+      rawKey.fill(0);
+      ikm.fill(0);
+      this._ssEcdh.fill(0);
+      this._ssSender.fill(0);
+      this._ssReceiver.fill(0);
+      this._mlkem.priv.sk.fill(0);
+      this._x25519 = this._mlkem = null;
       this._log('handshake', 'session key derived (HKDF over X25519+MLKEM+PSK)', 'ok');
 
       this._send({ t: 'ready' });
@@ -452,6 +466,7 @@
       const ctBuf = await crypto.subtle.encrypt(
         { name: 'AES-GCM', iv }, this.sessionKey, enc.encode(String(text))
       );
+      if (this.dc?.readyState !== 'open') throw new Error('channel closed');
       this._send({
         t: 'msg',
         iv: bytesToBinStr(iv),
@@ -464,6 +479,9 @@
       if (this._waitingPeerTimer) { clearTimeout(this._waitingPeerTimer); this._waitingPeerTimer = null; }
       try { if (this.dc) this.dc.close(); } catch {}
       try { if (this.pc) this.pc.close(); } catch {}
+      this.sessionKey = null;
+      this._mlkem?.priv?.sk?.fill(0);
+      this._mlkem = this._x25519 = null;
       this._setPhase('closed');
     }
   }

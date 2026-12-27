@@ -61,6 +61,22 @@ jobs:
             kill "$(cat server.pid)" || true
           fi
 
+  browser:
+    name: Local Chrome conversations
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Install isolated browser test driver
+        run: npm install --prefix "$RUNNER_TEMP/nee2p-tests" --ignore-scripts --no-audit --no-fund playwright-core@1.51.1
+      - name: Test relay, Direct, FastNote and offline startup
+        run: NODE_PATH="$RUNNER_TEMP/nee2p-tests/node_modules" node tools/smoke-browser.cjs
+
   docker:
     name: Docker build
     runs-on: ubuntu-latest
